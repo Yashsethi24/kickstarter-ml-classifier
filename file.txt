@@ -90,6 +90,6 @@ summary_loss_df["total"] = (
 
 summary_loss_df = summary_loss_df.round(2).reset_index()
 
-# Display reports
+# Display report
 display(summary_df)
 display(summary_loss_df)
