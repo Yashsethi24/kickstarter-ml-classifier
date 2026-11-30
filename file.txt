@@ -1,49 +1,20 @@
-import pandas as pd
+account_count['OPEN_YM'] = account_count['OPEN_YM'].astype(str)
+total_charges['OPEN_YM'] = total_charges['OPEN_YM'].astype(str)
 
-df = claims_df.copy()
+display(account_count)
+display(total_charges)
 
-# Convert dates to year-month
+
 df['OPEN_YM'] = pd.to_datetime(
     df['OPEN_DT'], errors='coerce'
-).dt.to_period('M')
+).dt.strftime('%Y-%m')
 
 df['CLM_YM'] = pd.to_datetime(
     df['CLM_DT'], errors='coerce'
-).dt.to_period('M')
+).dt.strftime('%Y-%m')
 
-# Get the latest 6 claim months
 last_6_months = pd.period_range(
     end=df['CLM_YM'].max(),
     periods=6,
     freq='M'
-)
-
-df = df[df['CLM_YM'].isin(last_6_months)]
-
-# Report 1: Unique arrangement count
-account_count = pd.pivot_table(
-    df,
-    index='OPEN_YM',
-    columns='CLM_YM',
-    values='ARRANGEMENT_NUMBER',
-    aggfunc='nunique',
-    fill_value=0
-).reindex(columns=last_6_months, fill_value=0)
-
-# Report 2: Sum of charges
-total_charges = pd.pivot_table(
-    df,
-    index='OPEN_YM',
-    columns='CLM_YM',
-    values='CHARGES',
-    aggfunc='sum',
-    fill_value=0
-).reindex(columns=last_6_months, fill_value=0)
-
-# Sort and format
-account_count = account_count.sort_index().astype(int)
-total_charges = total_charges.sort_index().round(2)
-
-# Display reports
-display(account_count)
-display(total_charges)
+).astype(str)
