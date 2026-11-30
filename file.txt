@@ -2,70 +2,94 @@ import pandas as pd
 
 df = claims_df.copy()
 
-# Convert opening date and claim date to year-month
-df['OPEN_YM'] = pd.to_datetime(
-    df['OPEN_DT'], errors='coerce'
-).dt.strftime('%Y-%m')
+# Normalize dates
+open_dt = pd.to_datetime(
+    df["OPEN_DT"], errors="coerce"
+).dt.normalize()
 
-df['CLM_YM'] = pd.to_datetime(
-    df['CLM_DT'], errors='coerce'
-).dt.strftime('%Y-%m')
+claim_dt = pd.to_datetime(
+    df["CLM_DT"], errors="coerce"
+).dt.normalize()
 
-# Identify the latest 6 claim months
-last_6_months = pd.period_range(
-    end=df['CLM_YM'].dropna().max(),
-    periods=6,
-    freq='M'
-).astype(str).tolist()
+# Calculate claim month and days to claim
+df["CLM_YM"] = claim_dt.dt.strftime("%Y-%m")
+df["days_to_claim"] = (claim_dt - open_dt).dt.days
 
-# Filter data for the latest 6 claim months
-df = df[df['CLM_YM'].isin(last_6_months)].copy()
-
-# Convert charges to numeric
-df['CHARGES'] = pd.to_numeric(
-    df['CHARGES'], errors='coerce'
+# Convert total loss to numeric
+df["tot_loss"] = pd.to_numeric(
+    df["tot_loss"], errors="coerce"
 )
 
-# Report 1: Unique arrangement count
-account_count = pd.pivot_table(
-    df,
-    index='OPEN_YM',
-    columns='CLM_YM',
-    values='ARRANGEMENT_NUMBER',
-    aggfunc='nunique',
-    fill_value=0
+# Define claim day buckets
+labels = [
+    "0-1 days",
+    "1-2 days",
+    "2-3 days",
+    "4-10 days",
+    "11-15 days",
+    "16-30 days",
+    "31-60 days",
+    "61-90 days",
+    "91-180 days",
+    "181+ days"
+]
+
+df["claim_day_bucket"] = pd.cut(
+    df["days_to_claim"],
+    bins=[
+        -1, 1, 2, 3, 10, 15, 30,
+        60, 90, 180, float("inf")
+    ],
+    labels=labels,
+    right=True
 )
 
-account_count = (
-    account_count
-    .reindex(columns=last_6_months, fill_value=0)
+# Exclude records without valid claim buckets
+valid_df = df.dropna(
+    subset=["CLM_YM", "claim_day_bucket"]
+).copy()
+
+# REPORT 1: Unique application count
+summary_df = (
+    valid_df.groupby(
+        ["CLM_YM", "claim_day_bucket"],
+        observed=False
+    )["Application_Number"]
+    .nunique()
+    .unstack("claim_day_bucket", fill_value=0)
+    .reindex(columns=labels, fill_value=0)
+    .rename_axis(columns=None)
     .sort_index()
-    .astype(int)
-    .reset_index()
 )
 
-account_count.columns.name = None
-
-# Report 2: Total charges
-total_charges = pd.pivot_table(
-    df,
-    index='OPEN_YM',
-    columns='CLM_YM',
-    values='CHARGES',
-    aggfunc='sum',
-    fill_value=0
+# Total distinct applications for each month
+summary_df["total"] = (
+    valid_df.groupby("CLM_YM")["Application_Number"]
+    .nunique()
 )
 
-total_charges = (
-    total_charges
-    .reindex(columns=last_6_months, fill_value=0)
+summary_df = summary_df.reset_index()
+
+# REPORT 2: Total loss
+summary_loss_df = (
+    valid_df.groupby(
+        ["CLM_YM", "claim_day_bucket"],
+        observed=False
+    )["tot_loss"]
+    .sum()
+    .unstack("claim_day_bucket", fill_value=0)
+    .reindex(columns=labels, fill_value=0)
+    .rename_axis(columns=None)
     .sort_index()
-    .round(2)
-    .reset_index()
 )
 
-total_charges.columns.name = None
+# Total loss for each month
+summary_loss_df["total"] = (
+    summary_loss_df[labels].sum(axis=1)
+)
 
-# Display both reports
-display(account_count)
-display(total_charges)
+summary_loss_df = summary_loss_df.round(2).reset_index()
+
+# Display reports
+display(summary_df)
+display(summary_loss_df)
