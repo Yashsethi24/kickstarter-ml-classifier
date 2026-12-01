@@ -12,15 +12,26 @@ accounts AS (
     LEFT JOIN hive_metastore.fiqm.applications f
         ON a.APPLICATION_NUMBER = f.APPLICATION_NUMBER
 ),
-cards AS (
+claims AS (
+    SELECT *
+    FROM MBNA_FRD_PIPE2YS
+    WHERE PORTFOLIO = 'AMZN'
+      AND CLM_FRD_TYP = 'Fraud Application'
+),
+blocks AS (
     SELECT DISTINCT
-        a.APPLICATION_NUMBER,
-        a.ACCOUNT_NUMBER AS FIQM_ACCOUNT_NUMBER,
-        s.ACCT_NUM
-    FROM accounts a
-    LEFT JOIN tsys.v_cfm_tsys_mbna_acct_slim s
-        ON TRY_CAST(a.ACCOUNT_NUMBER AS DECIMAL(38, 10))
-         = TRY_CAST(s.APPLID AS DECIMAL(38, 10))
+        APPLICATION_NUMBER,
+        Run_Date
+    FROM hive_metastore.canada_adhoc.app_offline_card_blocking_records
 )
-SELECT *
-FROM cards;
+SELECT
+    a.APPLICATION_NUMBER,
+    a.ACCOUNT_NUMBER AS FIQM_ACCOUNT_NUMBER,
+    c.*,
+    b.Run_Date AS BLOCK_RUN_DATE
+FROM accounts a
+LEFT JOIN claims c
+    ON CAST(a.ACCOUNT_NUMBER AS STRING)
+     = CAST(c.ARRANGEMENTNO AS STRING)
+LEFT JOIN blocks b
+    ON a.APPLICATION_NUMBER = b.APPLICATION_NUMBER;
