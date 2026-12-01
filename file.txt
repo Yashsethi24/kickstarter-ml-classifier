@@ -1,17 +1,5 @@
-first_action AS (
-    SELECT
-        act.APPLICATION_NUMBER,
-        MIN(TRY_CAST(act.DATE_UPDATED AS TIMESTAMP)) AS FIRST_ACTION_TIME
-    FROM hive_metastore.fiqm.tdct_rt_action act
-    INNER JOIN hive_metastore.fiqm.applications app
-        ON act.APPLICATION_NUMBER = app.APPLICATION_NUMBER
-    WHERE act.ACTION_STATUS_NAME IN (
-        'Under Investigation',
-        'Highly Suspect'
-    )
-      AND TRY_CAST(act.DATE_UPDATED AS TIMESTAMP)
-            >= CAST(app.APPLICATION_DATE AS TIMESTAMP)
-      AND TRY_CAST(act.DATE_UPDATED AS TIMESTAMP)
-            < CAST(app.APPLICATION_DATE AS TIMESTAMP) + INTERVAL 2 DAYS
-    GROUP BY act.APPLICATION_NUMBER
-)
+df["customer_name"] = (
+    df["Customer Std Address First Name"].fillna("").str.strip()
+    + " "
+    + df["Customer Std Address Last Name"].fillna("").str.strip()
+).str.strip()
