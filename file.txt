@@ -1,37 +1,30 @@
 %sql
-WITH apps AS (
-    SELECT DISTINCT APPLICATION_NUMBER
-    FROM AMZ_APPS
-    WHERE autoblock_alert_ind = 1
-),
-accounts AS (
-    SELECT DISTINCT
-        a.APPLICATION_NUMBER,
-        f.ACCOUNT_NUMBER
-    FROM apps a
-    LEFT JOIN hive_metastore.fiqm.applications f
-        ON a.APPLICATION_NUMBER = f.APPLICATION_NUMBER
-),
-claims AS (
-    SELECT *
-    FROM MBNA_FRD_PIPE2YS
-    WHERE PORTFOLIO = 'AMZN'
-      AND CLM_FRD_TYP = 'Fraud Application'
-),
-blocks AS (
-    SELECT DISTINCT
+WITH categorized AS (
+    SELECT
+        CLM_YM,
         APPLICATION_NUMBER,
-        Run_Date
-    FROM hive_metastore.canada_adhoc.app_offline_card_blocking_records
+        CHARGES,
+        CASE
+            WHEN BLOCK_RUN_DATE IS NULL
+                THEN 'No block date'
+            WHEN TRANS_DT IS NULL
+                THEN 'Missing transaction date'
+            WHEN CAST(TRANS_DT AS DATE) <= CAST(BLOCK_RUN_DATE AS DATE)
+                THEN 'On or before block date'
+            ELSE 'After block date'
+        END AS TRANSACTION_CATEGORY
+    FROM your_previous_result
 )
 SELECT
-    a.APPLICATION_NUMBER,
-    a.ACCOUNT_NUMBER AS FIQM_ACCOUNT_NUMBER,
-    c.*,
-    b.Run_Date AS BLOCK_RUN_DATE
-FROM accounts a
-LEFT JOIN claims c
-    ON CAST(a.ACCOUNT_NUMBER AS STRING)
-     = CAST(c.ARRANGEMENTNO AS STRING)
-LEFT JOIN blocks b
-    ON a.APPLICATION_NUMBER = b.APPLICATION_NUMBER;
+    CLM_YM,
+    TRANSACTION_CATEGORY,
+    COUNT(*) AS TRANSACTION_COUNT,
+    COUNT(DISTINCT APPLICATION_NUMBER) AS APPLICATION_COUNT,
+    SUM(COALESCE(CHARGES, 0)) AS TOTAL_CHARGES
+FROM categorized
+GROUP BY
+    CLM_YM,
+    TRANSACTION_CATEGORY
+ORDER BY
+    CLM_YM,
+    TRANSACTION_CATEGORY;
