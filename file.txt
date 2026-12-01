@@ -1,5 +1,24 @@
-df["customer_name"] = (
-    df["Customer Std Address First Name"].fillna("").str.strip()
-    + " "
-    + df["Customer Std Address Last Name"].fillna("").str.strip()
-).str.strip()
+%sql
+CREATE OR REPLACE TEMPORARY VIEW CLAIMS_CARDS_APPLICATIONS AS
+WITH card_mapping AS (
+    SELECT DISTINCT
+        ACCT_NUM,
+        TRY_CAST(APPLID AS DECIMAL(38, 10)) AS APPLID
+    FROM tsys.v_cfm_tsys_mbna_acct_slim
+),
+application_mapping AS (
+    SELECT DISTINCT
+        ACCOUNT_NUMBER,
+        APPLICATION_NUMBER
+    FROM hive_metastore.fiqm.applications
+)
+SELECT
+    c.*,
+    s.APPLID AS TSYS_APPLID,
+    f.ACCOUNT_NUMBER AS FIQM_ACCOUNT_NUMBER,
+    f.APPLICATION_NUMBER
+FROM CLAIMS_TABLE_CARDS c
+LEFT JOIN card_mapping s
+    ON CAST(c.ACCOUNTNUMBER AS STRING) = s.ACCT_NUM
+LEFT JOIN application_mapping f
+    ON s.APPLID = TRY_CAST(f.ACCOUNT_NUMBER AS DECIMAL(38, 10));
