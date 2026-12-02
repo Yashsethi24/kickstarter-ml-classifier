@@ -1,106 +1,54 @@
-claims_enriched.createOrReplaceTempView("claims_with_application")
+claims_flagged.createOrReplaceTempView("claims_flagged")
 
-claims_flagged = spark.sql("""
-WITH autoblock_queues AS (
-    SELECT * FROM VALUES
-        ('MBNA_CUETS - T1 - High Risk List Match or Velocity'),
-        ('MBNA_CUETS - T1 - Detailed Strategy Rules'),
-        ('MBNA_CUETS - T1 - Quebec Autoblock')
-    AS q(TASK_NAME)
-),
-
-alerts AS (
-    SELECT APPLICATION_NUMBER, TASK_NAME
-    FROM hive_metastore.fiqm.tdct_rt_match
-    WHERE TASK_NAME LIKE 'MBNA%'
-      AND TASK_NAME != 'MBNA_CUETS RETRO'
-      AND CAST(CREATE_DATE_TIME AS DATE) >= DATE '2026-01-01'
-)
-
-SELECT
-    c.*,
-
-    CASE WHEN EXISTS (
-        SELECT 1
-        FROM alerts m
-        WHERE m.APPLICATION_NUMBER = c.APPLICATION_NUMBER
-    ) THEN 1 ELSE 0 END AS priority_alert_ind,
-
-    CASE WHEN EXISTS (
-        SELECT 1
-        FROM alerts m
-        INNER JOIN autoblock_queues q
-            ON m.TASK_NAME = q.TASK_NAME
-        WHERE m.APPLICATION_NUMBER = c.APPLICATION_NUMBER
-    ) THEN 1 ELSE 0 END AS autoblock_alert_ind,
-
-    CASE WHEN EXISTS (
-        SELECT 1
-        FROM alerts m
-        WHERE m.APPLICATION_NUMBER = c.APPLICATION_NUMBER
-          AND m.TASK_NAME NOT IN (
-              SELECT TASK_NAME FROM autoblock_queues
-          )
-    ) THEN 1 ELSE 0 END AS non_autoblock_alert_ind,
-
-    CASE WHEN EXISTS (
-        SELECT 1
-        FROM hive_metastore.fiqm.tdct_rt_action act
-        INNER JOIN hive_metastore.fiqm.applications app
-            ON act.APPLICATION_NUMBER = app.APPLICATION_NUMBER
-        WHERE act.APPLICATION_NUMBER = c.APPLICATION_NUMBER
-          AND UPPER(SUBSTRING(act.APPLICATION_NUMBER, 1, 1))
-              BETWEEN 'A' AND 'F'
-          AND act.ACTION_STATUS_CODE IN ('H', 'S')
-          AND DATEDIFF(
-              CAST(act.DATE_UPDATED AS DATE),
-              app.APPLICATION_DATE
-          ) BETWEEN 0 AND 9
-    ) THEN 1 ELSE 0 END AS app_fraud_marked,
-
-    CASE WHEN EXISTS (
-        SELECT 1
-        FROM tsys.v_cfm_tsys_mbna_acct_slim s
-        INNER JOIN hive_metastore.fiqm.applications app
-            ON CAST(CAST(s.APPLID AS DECIMAL(38, 0)) AS STRING)
-               = app.ACCOUNT_NUMBER
-        WHERE s.ACCT_NUM_TA1 = c.ACCOUNTNUMBER
-          AND app.APPLICATION_NUMBER = c.APPLICATION_NUMBER
-          AND (
-              app.ADDRESS_PROVINCE != s.STATE
-              OR app.ADDRESS_POSTAL_CODE != s.ZIP
-          )
-    ) THEN 1 ELSE 0 END AS add_mismatch_ind,
-
-    CASE WHEN EXISTS (
-        SELECT 1
-        FROM tsys.v_cfm_tsys_mbna_acct_slim s
-        WHERE s.ACCT_NUM_TA1 = c.ACCOUNTNUMBER
-          AND s.STF_FRAUD != ''
-    ) THEN 1 ELSE 0 END AS card_fraud_ind
-    , (
-        SELECT MIN(act.DATE_UPDATED)
-        FROM hive_metastore.fiqm.tdct_rt_action act
-        WHERE act.APPLICATION_NUMBER = c.APPLICATION_NUMBER
-    ) AS earliest_action_date
-
-    , (
-        SELECT MAX(act.DATE_UPDATED)
-        FROM hive_metastore.fiqm.tdct_rt_action act
-        WHERE act.APPLICATION_NUMBER = c.APPLICATION_NUMBER
-    ) AS latest_action_date
-
-    , (
-        SELECT MIN(m.CREATE_DATE_TIME)
-        FROM hive_metastore.fiqm.tdct_rt_match m
-        WHERE m.APPLICATION_NUMBER = c.APPLICATION_NUMBER
-    ) AS earliest_alert_date
-
-    , (
-        SELECT MAX(m.CREATE_DATE_TIME)
-        FROM hive_metastore.fiqm.tdct_rt_match m
-        WHERE m.APPLICATION_NUMBER = c.APPLICATION_NUMBER
-    ) AS latest_alert_date
-
-FROM claims_with_application c
+# Retain transaction-level details for matched applications.
+filtered_claims = spark.sql("""
+    SELECT
+        c.*,
+        DATEDIFF(
+            CAST(c.TRANS_DT AS DATE),
+            CAST(c.APPLICATION_DATE AS DATE)
+        ) AS days_from_application
+    FROM claims_flagged c
+    WHERE c.APPLICATION_NUMBER IN (
+        SELECT APPLICATION_NUMBER
+        FROM matched_applications
+    )
 """)
+
+filtered_claims.createOrReplaceTempView("filtered_claims")
+
+# Monthly summary by days from application.
+transaction_summary = spark.sql("""
+    WITH bucketed AS (
+        SELECT
+            CLM_YM,
+            CHARGES,
+            CASE
+                WHEN days_from_application IS NULL THEN 'Unknown date'
+                WHEN days_from_application < 0 THEN 'Before application'
+                WHEN days_from_application = 0 THEN 'Day 0 - Same day'
+                WHEN days_from_application = 1 THEN 'Day 1'
+                WHEN days_from_application = 2 THEN 'Day 2'
+                WHEN days_from_application = 3 THEN 'Day 3'
+                WHEN days_from_application = 4 THEN 'Day 4'
+                ELSE 'Day 5+'
+            END AS transaction_day_bucket,
+            CASE
+                WHEN days_from_application IS NULL THEN 7
+                WHEN days_from_application < 0 THEN 6
+                WHEN days_from_application >= 5 THEN 5
+                ELSE days_from_application
+            END AS bucket_order
+        FROM filtered_claims
+    )
+    SELECT
+        CLM_YM,
+        transaction_day_bucket,
+        COUNT(*) AS transaction_count,
+        SUM(CHARGES) AS total_charges
+    FROM bucketed
+    GROUP BY CLM_YM, transaction_day_bucket, bucket_order
+    ORDER BY CLM_YM, bucket_order
+""")
+
+display(transaction_summary)
