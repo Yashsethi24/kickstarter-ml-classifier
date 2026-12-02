@@ -1,35 +1,100 @@
-claims_flagged = claims_flagged.withColumnRenamed(
-    "OM5_allot_date", "OM5_alert_date"
+import pandas as pd
+from pyspark.sql import functions as F
+
+# Keep only the application number and run date from pandas.
+hist_lookup_pd = hist_df[
+    ["Application_Number", "Run_Date"]
+].dropna(subset=["Application_Number"]).copy()
+
+hist_lookup_pd["Run_Date"] = pd.to_datetime(
+    hist_lookup_pd["Run_Date"],
+    errors="raise"
 )
 
-claims_flagged.createOrReplaceTempView("claims_flagged")
+hist_lookup = spark.createDataFrame(
+    [
+        (
+            str(app),
+            run_date.strftime("%Y-%m-%d")
+            if pd.notna(run_date) else None
+        )
+        for app, run_date in
+        hist_lookup_pd.itertuples(index=False, name=None)
+    ],
+    schema="hist_application_number string, run_date_text string"
+)
 
-om5_timing_summary = spark.sql("""
-    WITH classified AS (
-        SELECT
-            CLM_YM,
-            APPLICATION_NUMBER,
-            CHARGES,
-            CASE
-                WHEN CAST(TRANS_DT AS DATE) IS NULL
-                  OR OM5_alert_date IS NULL
-                    THEN 'Unknown date'
-                WHEN CAST(TRANS_DT AS DATE) <= OM5_alert_date
-                    THEN 'On or before OM5 alert'
-                ELSE 'After OM5 alert'
-            END AS transaction_timing
-        FROM claims_flagged
-        WHERE om5_rollout_ind = 1
+# One lookup row per application; claims remain at transaction level.
+hist_lookup = (
+    hist_lookup
+    .withColumn("Run_Date", F.to_date("run_date_text"))
+    .groupBy("hist_application_number")
+    .agg(F.min("Run_Date").alias("Run_Date"))
+)
+
+claims_with_run = (
+    claims_flagged
+    .join(
+        hist_lookup,
+        claims_flagged["APPLICATION_NUMBER"]
+        == hist_lookup["hist_application_number"],
+        "left"
     )
+    .drop("hist_application_number")
+)
+
+claims_with_run.createOrReplaceTempView("claims_with_run")
+
+run_timing_details = spark.sql("""
+    WITH reference_dates AS (
+        SELECT
+            c.*,
+            CASE
+                WHEN Run_Date IS NOT NULL
+                    THEN CAST(Run_Date AS DATE)
+                WHEN
+                    DATEDIFF(
+                        CAST(earliest_action_date AS DATE),
+                        CAST(LOAD_DATE AS DATE)
+                    ) BETWEEN 0 AND 10
+                    OR
+                    DATEDIFF(
+                        CAST(earliest_action_date AS DATE),
+                        CAST(APPLICATION_DATE AS DATE)
+                    ) BETWEEN 0 AND 10
+                    THEN CAST(earliest_action_date AS DATE)
+            END AS reference_date
+        FROM claims_with_run c
+    )
+    SELECT
+        *,
+        DATEDIFF(
+            CAST(TRANS_DT AS DATE),
+            reference_date
+        ) AS days_from_reference,
+        CASE
+            WHEN CAST(TRANS_DT AS DATE) IS NULL
+              OR reference_date IS NULL
+                THEN 'Unknown date'
+            WHEN CAST(TRANS_DT AS DATE) <= reference_date
+                THEN 'On or before reference date'
+            ELSE 'After reference date'
+        END AS transaction_timing
+    FROM reference_dates
+""")
+
+run_timing_details.createOrReplaceTempView("run_timing_details")
+
+run_timing_summary = spark.sql("""
     SELECT
         CLM_YM,
         transaction_timing,
         COUNT(DISTINCT APPLICATION_NUMBER) AS application_count,
         COUNT(*) AS transaction_count,
         SUM(CHARGES) AS total_charges
-    FROM classified
+    FROM run_timing_details
     GROUP BY CLM_YM, transaction_timing
     ORDER BY CLM_YM, transaction_timing
 """)
 
-display(om5_timing_summary)
+display(run_timing_summary)
