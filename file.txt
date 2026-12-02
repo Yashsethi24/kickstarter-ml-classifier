@@ -1,54 +1,34 @@
+from pyspark.sql import functions as F
+
+# Unique application list prevents duplicate claim transaction rows.
+om5_applications = spark.createDataFrame(
+    [
+        (app,)
+        for app in (
+            df["Application_Number"]
+            .dropna()
+            .astype(str)
+            .drop_duplicates()
+        )
+    ],
+    schema="om5_application_number string"
+)
+
+claims_flagged = (
+    claims_flagged
+    .join(
+        om5_applications,
+        claims_flagged["APPLICATION_NUMBER"]
+        == om5_applications["om5_application_number"],
+        "left"
+    )
+    .withColumn(
+        "om5_rollout_ind",
+        F.when(
+            F.col("om5_application_number").isNotNull(), 1
+        ).otherwise(0)
+    )
+    .drop("om5_application_number")
+)
+
 claims_flagged.createOrReplaceTempView("claims_flagged")
-
-# Retain transaction-level details for matched applications.
-filtered_claims = spark.sql("""
-    SELECT
-        c.*,
-        DATEDIFF(
-            CAST(c.TRANS_DT AS DATE),
-            CAST(c.APPLICATION_DATE AS DATE)
-        ) AS days_from_application
-    FROM claims_flagged c
-    WHERE c.APPLICATION_NUMBER IN (
-        SELECT APPLICATION_NUMBER
-        FROM matched_applications
-    )
-""")
-
-filtered_claims.createOrReplaceTempView("filtered_claims")
-
-# Monthly summary by days from application.
-transaction_summary = spark.sql("""
-    WITH bucketed AS (
-        SELECT
-            CLM_YM,
-            CHARGES,
-            CASE
-                WHEN days_from_application IS NULL THEN 'Unknown date'
-                WHEN days_from_application < 0 THEN 'Before application'
-                WHEN days_from_application = 0 THEN 'Day 0 - Same day'
-                WHEN days_from_application = 1 THEN 'Day 1'
-                WHEN days_from_application = 2 THEN 'Day 2'
-                WHEN days_from_application = 3 THEN 'Day 3'
-                WHEN days_from_application = 4 THEN 'Day 4'
-                ELSE 'Day 5+'
-            END AS transaction_day_bucket,
-            CASE
-                WHEN days_from_application IS NULL THEN 7
-                WHEN days_from_application < 0 THEN 6
-                WHEN days_from_application >= 5 THEN 5
-                ELSE days_from_application
-            END AS bucket_order
-        FROM filtered_claims
-    )
-    SELECT
-        CLM_YM,
-        transaction_day_bucket,
-        COUNT(*) AS transaction_count,
-        SUM(CHARGES) AS total_charges
-    FROM bucketed
-    GROUP BY CLM_YM, transaction_day_bucket, bucket_order
-    ORDER BY CLM_YM, bucket_order
-""")
-
-display(transaction_summary)
