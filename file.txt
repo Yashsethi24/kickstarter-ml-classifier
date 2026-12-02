@@ -1,25 +1,50 @@
+import pandas as pd
 from pyspark.sql import functions as F
 
-# Unique application list prevents duplicate claim transaction rows.
-om5_applications = spark.createDataFrame(
-    [
-        (app,)
-        for app in (
-            df["Application_Number"]
-            .dropna()
-            .astype(str)
-            .drop_duplicates()
-        )
-    ],
-    schema="om5_application_number string"
+om5_details_pd = (
+    df[["Application_Number", "Alert Date", "Action_status"]]
+    .dropna(subset=["Application_Number"])
+    .copy()
 )
 
+om5_details_pd["Application_Number"] = (
+    om5_details_pd["Application_Number"].astype(str)
+)
+
+om5_details_pd = om5_details_pd.drop_duplicates()
+
+# Multiple different records need a selection rule before joining.
+if om5_details_pd["Application_Number"].duplicated().any():
+    raise ValueError(
+        "OM5 has multiple records per application. "
+        "Choose whether to retain the earliest or latest allot record."
+    )
+
+om5_details = spark.createDataFrame(
+    [
+        (
+            app,
+            str(allot_date) if pd.notna(allot_date) else None,
+            str(status) if pd.notna(status) else None
+        )
+        for app, allot_date, status in
+        om5_details_pd.itertuples(index=False, name=None)
+    ],
+    schema="""
+        om5_application_number string,
+        OM5_allot_date string,
+        OM5_action_status string
+    """
+)
+
+# Remove columns from the previous OM5 join if already present.
 claims_flagged = (
     claims_flagged
+    .drop("om5_rollout_ind", "OM5_allot_date", "OM5_action_status")
     .join(
-        om5_applications,
+        om5_details,
         claims_flagged["APPLICATION_NUMBER"]
-        == om5_applications["om5_application_number"],
+        == om5_details["om5_application_number"],
         "left"
     )
     .withColumn(
