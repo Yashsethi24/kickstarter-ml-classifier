@@ -1,3 +1,74 @@
+
+User attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachmentUser attachment
+Give me an optimized code for this.
+$fraud-analytics-work-assistant
+
+3:00 PM
+Created the optimized PySpark code and usage notes.
+
+The rewrite:
+
+Keeps large datasets in Spark.
+Aggregates claims before joins to prevent inflated losses.
+Counts card balances once per rule and reporting period.
+Removes BEF processing unused by the final Amazon application-fraud report.
+Reuses intermediate results through Spark persistence.
+After importing or pasting the code into Databricks, use your existing CSV DataFrame:
+
+outputs = build_reports(spark, df, report_month="2026-11-01")
+
+display(outputs["monthly_report"])
+display(outputs["final_summary"])
+display(outputs["claim_action_summary"])
+
+# After displaying/exporting all results:
+outputs["cleanup"]()
+Validation: Python syntax passed. Databricks execution and performance remain untested. The notes explain calculation corrections and assumptions; photo 30’s incomplete tree function is replaced with a hierarchical table.
+
+
+Edited 2 files
++589
+-0
+optimized_oms_report.py
+optimized_oms_report.py
++460
+-0
+optimized_oms_report_README.txt
+optimized_oms_report_README.txt
++129
+-0
+3:06 PM
+User attachment
+df is missing the exact header Account_Number; my earlier code assumed it existed.
+
+I’ve corrected the code file to:
+
+Accept headers such as ACCOUNT_NUMBER and Account Number.
+Retrieve ACCOUNT_NUMBER from FIQM applications when that column is absent.
+Stop with a clear error if an application maps to conflicting accounts.
+Replace your notebook’s code with the updated file, rerun that cell, then run:
+
+outputs = build_reports(spark, df, report_month="2026-11-01")
+Syntax and header checks passed locally; the FIQM lookup remains untested in Databricks.
+
+
+Edited 2 files
++43
+-1
+optimized_oms_report.py
+optimized_oms_report.py
++35
+-1
+optimized_oms_report_README.txt
+optimized_oms_report_README.txt
++8
+-0
+3:13 PM
+
+
+
+Corporate
+optimized_oms_report.py
 """Databricks source: Amazon OMS application/claim reporting from photos 1-30.
 
 Use an active Databricks Spark session. See optimized_oms_report_README.txt.
@@ -116,6 +187,8 @@ def prepare_alerts(spark, df):
 
 def extract_claim_losses(spark, report_month, amazon_bins, cache=lambda frame: frame):
     """One row/card. Retains the photos' in-month claim-history scope.
+def extract_claim_losses(spark, report_month, amazon_bins, cache=lambda frame: frame, lookback_months=3):
+    """One row/card across the requested completed-month claim-history window.
 
     The BEF/SEC/chargeback branches are unnecessary for the final FA-only output.
     CHARGES is the supplied loss proxy, not a newly defined net-loss measure.
@@ -123,9 +196,14 @@ def extract_claim_losses(spark, report_month, amazon_bins, cache=lambda frame: f
     month = date.fromisoformat(report_month)
     if month.day != 1:
         raise ValueError("report_month must be the first day, e.g. 2026-11-01")
+    if not isinstance(lookback_months, int) or isinstance(lookback_months, bool) or lookback_months < 1:
+        raise ValueError("lookback_months must be a positive integer")
+    start_index = month.year * 12 + month.month - lookback_months
+    start_month = date(start_index // 12, start_index % 12 + 1, 1)
     next_month = date(month.year + month.month // 12, month.month % 12 + 1, 1)
     history = spark.table(CLAIMS).filter(
         (F.col("RDEDAY") >= F.lit(month)) & (F.col("RDEDAY") < F.lit(next_month))
+        (F.col("RDEDAY") >= F.lit(start_month)) & (F.col("RDEDAY") < F.lit(next_month))
     ).select("ACCOUNTNUMBER", "PYID", "RDEDAY", "AS_OF_DATE", "PYSTATUSWORK", "FRAUDTYPE")
     history = cache(history.filter(F.substring("ACCOUNTNUMBER", 1, 6).isin(*amazon_bins)))
     # min/max structs choose coherent rows, replacing repeated window/self joins.
@@ -321,8 +399,10 @@ def add_claim_timing(frame, include_negative_within_3_days=True):
 
 def build_reports(
     spark, df, report_month="2026-11-01", slim_snapshot_date=None,
+    spark, df, report_month=None, slim_snapshot_date=None,
     amazon_bins=("528535", "558490"), priority_start="2026-01-01",
     include_negative_within_3_days=True,
+    lookback_months=3,
 ):
     """Return a dict of Spark outputs and a cleanup callback.
 
@@ -336,8 +416,14 @@ def build_reports(
         return cached[-1]
 
     try:
+        if report_month is None:
+            # Anchor on the latest completed month using the Spark session date.
+            report_month = spark.range(1).select(
+                F.trunc(F.add_months(F.current_date(), -1), "month").alias("month")
+            ).first()["month"].isoformat()
         alerts = keep(prepare_alerts(spark, df))
         losses = keep(extract_claim_losses(spark, report_month, amazon_bins, keep))
+        losses = keep(extract_claim_losses(spark, report_month, amazon_bins, keep, lookback_months))
 
         slim_source = spark.table(SLIM)
         if slim_snapshot_date is None:
@@ -461,6 +547,8 @@ def build_reports(
             "final_summary": final_summary,
             "claim_action_summary": summary,
             "slim_snapshot_date": str(slim_snapshot_date),
+            "claim_window_last_month": report_month,
+            "claim_window_months": lookback_months,
             "cleanup": cleanup,
         }
     except Exception:
@@ -485,6 +573,7 @@ def build_claim_tree(final_df, claim_timing=None):
 # COMMAND ----------
 # Run after loading your CSV as df (with identifiers read as strings):
 # outputs = build_reports(spark, df, report_month="2026-11-01")
+# outputs = build_reports(spark, df, lookback_months=3)
 # display(outputs["monthly_report"])
 # display(outputs["final_summary"])
 # display(outputs["claim_action_summary"])
