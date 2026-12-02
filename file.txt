@@ -1,9 +1,460 @@
-import pandas as pd
-import glob
-import os
+"""Databricks source: Amazon OMS application/claim reporting from photos 1-30.
 
-folder_path = r"Your_folder_path\Autoblocks\logs"
+Use an active Databricks Spark session. See optimized_oms_report_README.txt.
+No source tables are modified. Outputs remain Spark DataFrames.
+"""
+from datetime import date
 
-files = glob.glob(os.path.join(folder_path, "CON_*.csv"))
+from pyspark.sql import DataFrame, Window, functions as F
+from pyspark import StorageLevel
 
-df = pd.concat([pd.read_csv(f, dtype=str) for f in files], ignore_index=True)
+
+APPLICATIONS = "hive_metastore.fiqm.applications"
+SLIM = "tsys.v_cfm_tsys_mbna_acct_slim"
+MATCHES = "hive_metastore.fiqm.tdct_rt_match"
+ACTIONS = "hive_metastore.fiqm.tdct_rt_action"
+CLAIMS = "hive_metastore.ccad.ca_mbna_claim"
+# Identifier transcribed from photo 11; confirm access in your catalog.
+CLAIM_TRANSACTIONS = "ccad.ca_mbna_claim_transaction"
+FRAUD_STATUSES = ["Highly Suspect", "Under Investigation", "Declined", "Withdrawn"]
+AUTOBLOCK_QUEUES = [
+    "MBNA_CUETS - T1 - High Risk List Match or Velocity",
+    "MBNA_CUETS - T1 - Detailed Strategy Rules",
+    "MBNA_CUETS - T1 - Quebec Autoblock",
+]
+MANUAL_QUEUE = "MBNA_CUETS - T1 - Manual Alerts"
+PENDING_STATUSES = [
+    "Pending-LiquidationChargeoff", "Pending-LiquidationChargeback",
+    "Pending-ManualAdjustment",
+]
+
+
+def cast_or_null(column, dtype):
+    """Databricks TRY_CAST keeps blank/malformed source dates visible as missing."""
+    quoted = "`" + column.replace("`", "``") + "`"
+    return F.expr(f"try_cast({quoted} AS {dtype})")
+
+
+def require_unique(frame, keys, label):
+    """Fail instead of silently picking a conflicting dimensional record."""
+    if frame.groupBy(*keys).count().filter(F.col("count") > 1).limit(1).count():
+        raise ValueError(
+            f"{label}: multiple records per {keys}. Resolve version/grain first."
+        )
+    return frame
+
+
+def app_account_key(column):
+    """Align ACCOUNT_NUMBER to integer-valued APPLID without double rounding.
+
+    Assumes these are numeric application/account keys, not card numbers.
+    Non-numeric values become null; audit those separately.
+    """
+    return F.when(
+        column.cast("string").rlike(r"^[0-9]+(?:\.0+)?$"),
+        F.regexp_replace(column.cast("string"), r"\.0+$", "")
+        .cast("decimal(38,0)").cast("string"),
+    )
+
+
+def prepare_alerts(spark, df):
+    """Accept the existing pandas df, or a Spark CSV loaded with inferSchema=False."""
+    if not isinstance(df, DataFrame):
+        columns = ["Application_Number", "Account_Number", "Alert Date", "Rule", "Action_status"]
+        if "Run_Date" in df.columns:
+            columns.append("Run_Date")
+        # Only the small input CSV crosses from pandas to Spark.
+        rows = df[columns].astype("string").fillna("").itertuples(index=False, name=None)
+        schema = ", ".join(f"`{c}` string" for c in columns)
+        df = spark.createDataFrame(list(rows), schema)
+    run_date = cast_or_null("Run_Date", "timestamp") if "Run_Date" in df.columns else F.lit(None).cast("timestamp")
+    return df.select(
+        F.col("Application_Number").cast("string").alias("Application_Number"),
+        F.col("Account_Number").cast("string").alias("Account_Number"),
+        app_account_key(F.col("Account_Number")).alias("account_key"),
+        cast_or_null("Alert Date", "timestamp").alias("Alert Date"),
+        F.col("Rule").cast("string").alias("Rule"),
+        F.col("Action_status").cast("string").alias("Action_status"),
+        run_date.alias("Run_Date"),
+    ).dropDuplicates()  # Exact duplicates of input reporting attributes only.
+
+
+def extract_claim_losses(spark, report_month, amazon_bins, cache=lambda frame: frame):
+    """One row/card. Retains the photos' in-month claim-history scope.
+
+    The BEF/SEC/chargeback branches are unnecessary for the final FA-only output.
+    CHARGES is the supplied loss proxy, not a newly defined net-loss measure.
+    """
+    month = date.fromisoformat(report_month)
+    if month.day != 1:
+        raise ValueError("report_month must be the first day, e.g. 2026-11-01")
+    next_month = date(month.year + month.month // 12, month.month % 12 + 1, 1)
+    history = spark.table(CLAIMS).filter(
+        (F.col("RDEDAY") >= F.lit(month)) & (F.col("RDEDAY") < F.lit(next_month))
+    ).select("ACCOUNTNUMBER", "PYID", "RDEDAY", "AS_OF_DATE", "PYSTATUSWORK", "FRAUDTYPE")
+    history = cache(history.filter(F.substring("ACCOUNTNUMBER", 1, 6).isin(*amazon_bins)))
+    # min/max structs choose coherent rows, replacing repeated window/self joins.
+    claim_row = F.struct(
+        F.col("RDEDAY").alias("claim_date"),
+        F.col("AS_OF_DATE").alias("updated_at"),
+        F.col("FRAUDTYPE").alias("fraud_type"),
+    )
+    co = F.col("PYSTATUSWORK") == "PostChargeOff-Resolved"
+    pending = F.col("PYSTATUSWORK").isin(*PENDING_STATUSES)
+    account = history.groupBy("ACCOUNTNUMBER").agg(
+        F.min(F.when(co, claim_row)).alias("first_co"),
+        F.min(F.when(pending, claim_row)).alias("first_pending"),
+        F.max(F.when(pending, claim_row)).alias("last_pending"),
+    ).withColumn(
+        "CLM_FRD_TYP",
+        F.when(F.col("first_co").isNotNull(), F.col("first_co.fraud_type"))
+        .when(
+            (F.col("first_pending.fraud_type") != F.col("last_pending.fraud_type"))
+            & ((F.col("first_pending.fraud_type") == "Fraud Application")
+               | (F.col("last_pending.fraud_type") == "Fraud Application")),
+            F.lit("Fraud Application"),
+        ).otherwise(F.col("last_pending.fraud_type")),
+    ).withColumn(
+        "CLM_DT", F.coalesce("first_co.claim_date", "first_pending.claim_date").cast("date")
+    ).filter(F.col("CLM_FRD_TYP") == "Fraud Application").select("ACCOUNTNUMBER", "CLM_DT")
+    account = cache(account)
+
+    # A claim entity can have several source history rows; select its identity once.
+    claim_ids = history.select("ACCOUNTNUMBER", "PYID").dropDuplicates().join(
+        account.select("ACCOUNTNUMBER"), "ACCOUNTNUMBER", "left_semi"
+    )
+    transactions = spark.table(CLAIM_TRANSACTIONS).filter(
+        F.col("REIMBURSEMENTSTATE") == "Trans"
+    ).select(
+        "PYID", "TRANSACTIONDATE", "TRANSACTIONDETAIL", "TRANSACTIONID",
+        "APPROVEDECLINECODE", "MCC", "TRANSACTIONPOSTDATE", "CHARGES", "AS_OF_DATE",
+    ).join(claim_ids, "PYID", "inner").withColumn(
+        "TRANS_DT", cast_or_null("TRANSACTIONDATE", "date")
+    )
+    # Preserve the photos' CLM_CHECK behavior, including SQL NULL semantics.
+    excluded = (
+        (F.col("MCC").isNull() & ~F.col("TRANSACTIONDETAIL").isin(
+            "# BALANCE TRANSFER TRANS", "# OPÉR TRANSFERT DE SOLDE"))
+        | (F.col("MCC") == "6010")
+        | ((F.col("APPROVEDECLINECODE") == "000000") & F.col("TRANSACTIONPOSTDATE").isNull())
+        | ((F.col("APPROVEDECLINECODE") != "000000") & F.col("TRANSACTIONPOSTDATE").isNull())
+    )
+    transactions = transactions.filter(
+        F.when(excluded, F.lit("N")).otherwise(F.lit("Y")) == "Y"
+    )
+    transaction_keys = [
+        "ACCOUNTNUMBER", "APPROVEDECLINECODE", "TRANS_DT", "TRANSACTIONDETAIL", "TRANSACTIONID",
+    ]
+    # Same natural key as photo 11. An equal-date conflict is surfaced, not chosen.
+    w = Window.partitionBy(*transaction_keys).orderBy(F.col("AS_OF_DATE").desc_nulls_last())
+    latest = transactions.withColumn("_rank", F.dense_rank().over(w)).filter(
+        F.col("_rank") == 1
+    ).select(*transaction_keys, "CHARGES").dropDuplicates()
+    latest = cache(latest)
+    require_unique(latest, transaction_keys, "Claim transaction at latest AS_OF_DATE")
+    losses = latest.groupBy("ACCOUNTNUMBER").agg(F.sum("CHARGES").alias("tot_loss"))
+    # Original pipeline drops cards with no eligible claim transaction.
+    return losses.join(account, "ACCOUNTNUMBER", "inner")
+
+
+def fiqm_details(spark, requested, priority_start, app_dates):
+    """Aggregate history to one row/application before any fact joins."""
+    matches = spark.table(MATCHES).select(
+        F.col("APPLICATION_NUMBER").alias("Application_Number"),
+        cast_or_null("CREATE_DATE_TIME", "timestamp").alias("created_at"),
+        "TASK_NAME",
+    ).join(requested, "Application_Number", "left_semi")
+    priority = (
+        F.col("TASK_NAME").like("MBNA%") & (F.col("TASK_NAME") != "MBNA_CUETS RETRO")
+        & (F.col("created_at") >= F.lit(priority_start).cast("timestamp"))
+    )
+    match_summary = matches.groupBy("Application_Number").agg(
+        F.min("created_at").alias("alert_date"),
+        F.max(F.when(priority, 1).otherwise(0)).alias("priority_alert_ind"),
+        F.max(F.when(priority & F.col("TASK_NAME").isin(*AUTOBLOCK_QUEUES), 1).otherwise(0)).alias("autoblock_alert_ind"),
+        F.max(F.when(priority & ~F.col("TASK_NAME").isin(*AUTOBLOCK_QUEUES), 1).otherwise(0)).alias("non_autoblock_alert_ind"),
+        F.max(F.when(F.trim("TASK_NAME") == MANUAL_QUEUE, 1).otherwise(0)).alias("TUIDX"),
+    )
+    actions = spark.table(ACTIONS).select(
+        F.col("APPLICATION_NUMBER").alias("Application_Number"),
+        cast_or_null("DATE_UPDATED", "timestamp").alias("action_datetime"),
+        F.col("ACTION_STATUS_CODE").cast("string").alias("action_code"),
+        F.col("ACTION_STATUS_NAME").cast("string").alias("action_name"),
+    ).join(requested, "Application_Number", "left_semi").filter(
+        F.col("action_datetime").isNotNull()
+    )
+    # Struct ordering is deterministic. Code/name decide equal timestamp ties;
+    # that is a reproducibility rule, not a confirmed Operations event order.
+    actions = actions.join(app_dates, "Application_Number", "left")
+    hs_days = F.datediff("action_datetime", "application_date")
+    hs_eligible = (
+        F.col("action_code").isin("H", "S")
+        & F.upper(F.substring("Application_Number", 1, 1)).between("A", "F")
+        & hs_days.between(0, 9)
+    )
+    row = F.struct("action_datetime", "action_code", "action_name")
+    action_summary = actions.groupBy("Application_Number").agg(
+        F.min(row).alias("earliest"), F.max(row).alias("latest"),
+        F.min(F.when(F.col("action_code").isin("H", "S"), F.col("action_datetime"))).alias("first_hs_datetime"),
+        F.max(F.when(hs_eligible, 1).otherwise(0)).alias("App_Fraud_marked"),
+    ).select(
+        "Application_Number", "first_hs_datetime", "App_Fraud_marked",
+        F.col("earliest.action_datetime").alias("earliest_action_datetime"),
+        F.col("earliest.action_code").alias("earliest_action_code"),
+        F.col("latest.action_datetime").alias("latest_action_datetime"),
+        F.col("latest.action_code").alias("latest_action_code"),
+        F.col("latest.action_name").alias("ACTION_STATUS_NAME"),
+    )
+    return requested.join(match_summary, "Application_Number", "left").join(
+        action_summary, "Application_Number", "left"
+    ).fillna(0, ["priority_alert_ind", "autoblock_alert_ind", "non_autoblock_alert_ind", "TUIDX", "App_Fraud_marked"])
+
+
+def create_report(detail, period):
+    """Unique app counts; each card contributes money once per period/rule."""
+    group = [period, "Rule"]
+    counts = detail.groupBy(*group).agg(
+        F.countDistinct("Application_Number").alias("Total_Applications"),
+        F.countDistinct("ACCT_NUM_TA1").alias("Total_Cards"),
+        F.countDistinct(F.when(F.col("Fraud_Ind") == 1, F.col("Application_Number"))).alias("Total_Frauds"),
+        F.countDistinct(F.when(F.col("Fraud_Missed_ops") == 1, F.col("Application_Number"))).alias("Fraud_Missed_Ops"),
+    )
+    cards = detail.filter(F.col("ACCT_NUM_TA1").isNotNull()).groupBy(
+        *group, "ACCT_NUM_TA1"
+    ).agg(
+        F.max("Fraud_Ind").alias("fraud"),
+        F.max("CUR_BAL_TOT").alias("balance"),
+        F.max("CR_LIM").alias("credit_limit"),
+    )  # max only collapses repeated copies of the already validated SLIM row.
+    money = cards.groupBy(*group).agg(
+        F.count(F.lit(1)).alias("_cards"),
+        F.sum(F.when(F.col("fraud") == 1, F.col("balance")).otherwise(0)).alias("CUR_BAL_TOT"),
+        F.sum(F.when(F.col("fraud") == 1, F.col("credit_limit")).otherwise(0)).alias("Total_Credit_Limit_Exposure"),
+        F.sum(F.when((F.col("fraud") == 1) & F.col("balance").isNull(), 1).otherwise(0)).alias("Fraud_Cards_Missing_Balance"),
+    )
+    # Null-safe joins retain missing dates/rules in the same way as dropna=False.
+    c, m = counts.alias("c"), money.alias("m")
+    condition = F.col(f"c.{period}").eqNullSafe(F.col(f"m.{period}")) & F.col("c.Rule").eqNullSafe(F.col("m.Rule"))
+    result = c.join(m, condition, "left").select("c.*", *[F.col(f"m.{x}") for x in money.columns if x not in group])
+    for column in ["CUR_BAL_TOT", "Total_Credit_Limit_Exposure", "Fraud_Cards_Missing_Balance"]:
+        result = result.withColumn(column, F.when(F.col("_cards").isNull(), 0).otherwise(F.col(column)))
+    result = result.drop("_cards")
+    return result.withColumn(
+        "Fraud_Exposure_Avoided", F.col("Total_Credit_Limit_Exposure") - F.col("CUR_BAL_TOT")
+    )
+
+
+def add_claim_timing(frame, include_negative_within_3_days=True):
+    months = (
+        (F.year("CLM_DT") - F.year("OPEN_DT")) * 12
+        + F.month("CLM_DT") - F.month("OPEN_DT")
+    )
+    frame = frame.withColumn("Months_to_Claim", months).withColumn(
+        "Claim_Timing",
+        F.when(months.isNull(), "Missing date")
+        .when(months < 0, "Before Open Date")
+        .when(months == 0, "Same Month")
+        .when(months == 1, "1 Month Later")
+        .when(months == 2, "2 Months Later")
+        .when(months == 3, "3 Months Later")
+        .otherwise(">3 Months Later"),
+    )
+    for name, column in {
+        "alerted": "alert_date", "actioned": "earliest_action_datetime", "run": "Run_Date",
+    }.items():
+        # Fractional elapsed days, matching photos 26-27. Uses session timezone.
+        days = (F.col(column).cast("double") - F.col("OPEN_DT").cast("timestamp").cast("double")) / 86400
+        within = days <= 3
+        if not include_negative_within_3_days:
+            within = within & (days >= 0)
+        frame = frame.withColumn(f"{name}_days_from_open", days).withColumn(
+            f"{name}_within_3_days", F.when(within, 1).otherwise(0)
+        ).withColumn(
+            f"{name}_timing",
+            F.when(days.isNull(), "Missing date").when(days < 0, "Before open date")
+            .when(days <= 3, "Within 3 days").otherwise("After 3 days"),
+        )
+    first, last = F.trim("earliest_action_code"), F.trim("latest_action_code")
+    known = (first != "") & (last != "")
+    return frame.withColumn(
+        "action_unchanged", F.when(known & (first == last), 1).otherwise(0)
+    ).withColumn(
+        "action_change", F.when(known, F.when(first == last, "Unchanged").otherwise("Changed"))
+        .otherwise("Missing action code"),
+    )
+
+
+def build_reports(
+    spark, df, report_month="2026-11-01", slim_snapshot_date=None,
+    amazon_bins=("528535", "558490"), priority_start="2026-01-01",
+    include_negative_within_3_days=True,
+):
+    """Return a dict of Spark outputs and a cleanup callback.
+
+    MBNA/Amazon scope only. No TDCT R-prefix normalization is applied.
+    Snapshot/version conflicts stop execution, with the affected grain named.
+    """
+    cached = []
+
+    def keep(frame):
+        cached.append(frame.persist(StorageLevel.MEMORY_AND_DISK))
+        return cached[-1]
+
+    try:
+        alerts = keep(prepare_alerts(spark, df))
+        losses = keep(extract_claim_losses(spark, report_month, amazon_bins, keep))
+
+        slim_source = spark.table(SLIM)
+        if slim_snapshot_date is None:
+            slim_snapshot_date = slim_source.agg(F.max("AS_OF_DATE")).first()[0]
+        if slim_snapshot_date is None:
+            raise ValueError("SLIM has no available AS_OF_DATE; supply a valid snapshot.")
+        slim = slim_source.filter(F.col("AS_OF_DATE") == F.lit(slim_snapshot_date).cast("date")).select(
+            "ACCT_NUM_TA1", F.when(
+                (F.col("APPLID") == F.floor("APPLID")) & (F.abs("APPLID") <= 9007199254740991),
+                F.col("APPLID").cast("decimal(38,0)").cast("string"),
+            ).alias("account_key"),
+            cast_or_null("OPEN_DT", "timestamp").alias("OPEN_DT"),
+            "CUR_BAL_TOT", "CR_LIM", "STC_SECURE_FRAUD", "STATC_TIERED_AUTH",
+            cast_or_null("SEC_FRAUD_STAT_DT", "date").alias("SEC_FRAUD_STAT_DT"), "STATE", "ZIP",
+        ).dropDuplicates()
+        wanted = alerts.select("account_key").filter(F.col("account_key").isNotNull()).distinct()
+        slim = slim.join(wanted, "account_key", "left_semi").unionByName(
+            slim.join(losses.select(F.col("ACCOUNTNUMBER").alias("ACCT_NUM_TA1")), "ACCT_NUM_TA1", "left_semi")
+        ).dropDuplicates()
+        slim = keep(slim)
+        require_unique(slim, ["ACCT_NUM_TA1"], "SLIM snapshot")
+        # Multiple cards for an APPLID are allowed; a card may map to one app only.
+        claim_cards = losses.join(slim, losses.ACCOUNTNUMBER == slim.ACCT_NUM_TA1, "left").drop("ACCT_NUM_TA1")
+        claim_keys = claim_cards.select("account_key").filter(F.col("account_key").isNotNull()).distinct()
+        apps = spark.table(APPLICATIONS).select(
+            F.col("APPLICATION_NUMBER").alias("Application_Number"),
+            app_account_key(F.col("ACCOUNT_NUMBER")).alias("account_key"),
+            F.col("APPLICATION_DATE").alias("application_date"),
+            "ADDRESS_PROVINCE", "ADDRESS_POSTAL_CODE",
+        ).join(claim_keys, "account_key", "left_semi").dropDuplicates()
+        # This stops both multiple application versions and multiple apps/account.
+        apps = keep(apps)
+        require_unique(apps, ["account_key"], "FIQM application/account mapping")
+        require_unique(apps, ["Application_Number"], "FIQM application versions")
+        claim_cards = claim_cards.join(apps, "account_key", "left")
+        require_unique(claim_cards, ["ACCOUNTNUMBER"], "Claim card after enrichment")
+
+        requested = alerts.select("Application_Number").unionByName(
+            claim_cards.select("Application_Number")
+        ).filter(F.col("Application_Number") != "").distinct()
+        fiqm = keep(fiqm_details(spark, requested, priority_start, apps.select("Application_Number", "application_date")))
+        detail = alerts.join(fiqm, "Application_Number", "left").join(
+            slim.drop("STATE", "ZIP"), "account_key", "left"
+        ).withColumn(
+            "Final_Status", F.when(
+                (F.col("Action_status") == "Highly Suspect") | (F.col("ACTION_STATUS_NAME") == "Highly Suspect"),
+                "Highly Suspect",
+            ).otherwise(F.coalesce("ACTION_STATUS_NAME", "Action_status")),
+        ).withColumn("Fraud_Ind", F.when(F.col("Final_Status").isin(*FRAUD_STATUSES), 1).otherwise(0)).withColumn(
+            "Fraud_Missed_ops", F.when(
+                (F.col("Action_status") == "Cleared") & F.col("ACTION_STATUS_NAME").isin(*FRAUD_STATUSES), 1
+            ).otherwise(0),
+        ).withColumn("date_diff", F.datediff("SEC_FRAUD_STAT_DT", "OPEN_DT")).withColumn(
+            "susp_ind_base", F.when(F.col("STATC_TIERED_AUTH").isin("L7", "L8"), 1).otherwise(0)
+        ).withColumn(
+            "Cnf_fraud_ind", F.when((F.col("STC_SECURE_FRAUD") != "") & F.col("date_diff").between(0, 90), 1).otherwise(0)
+        ).withColumn("Day", F.to_date("Alert Date")).withColumn(
+            "Week", F.date_trunc("week", F.col("Alert Date")).cast("date")
+        ).withColumn("Month", F.date_format("Alert Date", "yyyy-MM"))
+        detail = detail.withColumn(
+            "Fraud_Loss_Amt", F.when(F.col("Fraud_Ind") == 1, F.col("CUR_BAL_TOT")).otherwise(0)
+        ).withColumn(
+            "Fraud_Credit_Limit", F.when(F.col("Fraud_Ind") == 1, F.col("CR_LIM")).otherwise(0)
+        ).withColumn(
+            "Fraud_App", F.when(F.col("Fraud_Ind") == 1, F.col("Application_Number"))
+        ).withColumn(
+            "Fraud_Missed_App", F.when(F.col("Fraud_Missed_ops") == 1, F.col("Application_Number"))
+        )
+        detail = keep(detail)
+
+        # One OMS run timestamp/application, rather than joining every CSV row.
+        oms = alerts.groupBy("Application_Number").agg(
+            F.min("Run_Date").alias("Run_Date"), F.lit(1).alias("OMS_Alerted")
+        )
+        claims_df = claim_cards.join(fiqm, "Application_Number", "left").join(
+            oms, "Application_Number", "left"
+        ).fillna(0, ["OMS_Alerted", "priority_alert_ind", "autoblock_alert_ind", "non_autoblock_alert_ind", "TUIDX"])
+        claims_df = claims_df.withColumn(
+            "add_mismatch_ind", F.when(
+                (F.col("ADDRESS_PROVINCE") != F.col("STATE")) | (F.col("ADDRESS_POSTAL_CODE") != F.col("ZIP")), 1
+            ).otherwise(0),
+        )
+        claims_df = keep(add_claim_timing(claims_df, include_negative_within_3_days))
+        final_summary = claims_df.groupBy("Claim_Timing").agg(
+            F.countDistinct("Application_Number").alias("Total_Applications"),
+            F.countDistinct("ACCOUNTNUMBER").alias("Cards"),
+            F.countDistinct(F.when(F.col("OMS_Alerted") == 1, F.col("Application_Number"))).alias("OMS_Alerted_Applications"),
+            F.sum("tot_loss").alias("Total_Loss"),
+            F.sum(F.when(F.col("Application_Number").isNull(), 1).otherwise(0)).alias("Unmatched_Cards"),
+        ).withColumn(
+            "OMS_Alert_Rate", F.when(F.col("Total_Applications") > 0,
+                F.col("OMS_Alerted_Applications") / F.col("Total_Applications"))
+        )
+        # Deduplicate applications within each month/rule/bucket across alerts/cards.
+        days = F.datediff("Alert Date", "OPEN_DT")
+        distribution = detail.filter(F.col("CUR_BAL_TOT") > 0).withColumn(
+            "Days_Bucket", F.when(days.isNull(), "Missing date").when(days <= 0, "<=0 days")
+            .when(days <= 5, F.concat(days.cast("string"), F.lit(" days"))).otherwise(">5 days")
+        ).groupBy("Month", "Rule", "Days_Bucket").agg(
+            F.countDistinct("Application_Number").alias("Applications")
+        )
+        dimensions = ["Claim_Timing", "alerted_timing", "actioned_timing", "action_change", "run_timing"]
+        summary = claims_df.groupBy(*dimensions).agg(
+            F.countDistinct("Application_Number").alias("applications"),
+            F.countDistinct("ACCOUNTNUMBER").alias("cards"),
+            F.sum("tot_loss").alias("amount"),
+        )
+
+        def cleanup():
+            for frame in cached:
+                frame.unpersist()
+
+        return {
+            "df_act_cards": detail,
+            "daily_report": create_report(detail, "Day"),
+            "weekly_report": create_report(detail, "Week"),
+            "monthly_report": create_report(detail, "Month"),
+            "distribution": distribution,
+            "claims_df": claims_df,
+            "claim_distribution": final_summary.select("Claim_Timing", F.col("Total_Applications").alias("Applications"), "Cards", "Total_Loss"),
+            "final_summary": final_summary,
+            "claim_action_summary": summary,
+            "slim_snapshot_date": str(slim_snapshot_date),
+            "cleanup": cleanup,
+        }
+    except Exception:
+        for frame in cached:
+            frame.unpersist()
+        raise
+
+
+def build_claim_tree(final_df, claim_timing=None):
+    """A hierarchical table; photo 30 does not include the original HTML body."""
+    if claim_timing is not None:
+        final_df = final_df.filter(F.col("Claim_Timing") == claim_timing)
+    dimensions = ["Claim_Timing", "alerted_timing", "actioned_timing", "action_change", "run_timing", "TUIDX"]
+    return final_df.rollup(*dimensions).agg(
+        F.grouping_id(*dimensions).alias("grouping_id"),
+        F.countDistinct("Application_Number").alias("applications"),
+        F.countDistinct("ACCOUNTNUMBER").alias("cards"),
+        F.sum("tot_loss").alias("amount"),
+    )
+
+
+# COMMAND ----------
+# Run after loading your CSV as df (with identifiers read as strings):
+# outputs = build_reports(spark, df, report_month="2026-11-01")
+# display(outputs["monthly_report"])
+# display(outputs["final_summary"])
+# display(outputs["claim_action_summary"])
+# display(build_claim_tree(outputs["claims_df"]))
+# Convert only small final reports if needed:
+# monthly_report = outputs["monthly_report"].toPandas()
+# Call after all display/export actions finish:
+# outputs["cleanup"]()
