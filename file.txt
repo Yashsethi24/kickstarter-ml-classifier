@@ -57,16 +57,51 @@ def app_account_key(column):
     )
 
 
+def alert_header_names(columns):
+    """Match formatting variants only; do not guess unrelated column meanings."""
+    canonical = ["Application_Number", "Account_Number", "Alert Date", "Rule", "Action_status", "Run_Date"]
+    def token(value):
+        return "".join(c for c in str(value).casefold() if c.isalnum())
+    aliases = {token(c): c for c in canonical}
+    renamed = [aliases.get(token(c), c) for c in columns]
+    for name in canonical:
+        if renamed.count(name) > 1:
+            raise ValueError(f"Multiple CSV columns match {name!r}; select the intended column first.")
+    missing = [c for c in canonical if c not in ("Account_Number", "Run_Date") and c not in renamed]
+    if missing:
+        raise ValueError(f"Missing required CSV columns: {missing}. Available columns: {list(columns)}")
+    return renamed
+
+
 def prepare_alerts(spark, df):
     """Accept the existing pandas df, or a Spark CSV loaded with inferSchema=False."""
+    names = alert_header_names(df.columns)
+    if isinstance(df, DataFrame):
+        df = df.toDF(*names)
+    else:
+        df = df.copy()
+        df.columns = names
     if not isinstance(df, DataFrame):
         columns = ["Application_Number", "Account_Number", "Alert Date", "Rule", "Action_status"]
+        columns = ["Application_Number", "Alert Date", "Rule", "Action_status"]
+        if "Account_Number" in df.columns:
+            columns.append("Account_Number")
         if "Run_Date" in df.columns:
             columns.append("Run_Date")
         # Only the small input CSV crosses from pandas to Spark.
         rows = df[columns].astype("string").fillna("").itertuples(index=False, name=None)
         schema = ", ".join(f"`{c}` string" for c in columns)
         df = spark.createDataFrame(list(rows), schema)
+    if "Account_Number" not in df.columns:
+        requested = df.select(F.col("Application_Number").cast("string").alias("Application_Number")).distinct()
+        mapping = spark.table(APPLICATIONS).select(
+            F.col("APPLICATION_NUMBER").cast("string").alias("Application_Number"),
+            F.col("ACCOUNT_NUMBER").cast("string").alias("Account_Number"),
+        ).join(requested, "Application_Number", "left_semi").dropDuplicates()
+        require_unique(mapping, ["Application_Number"], "FIQM account lookup for CSV")
+        df = df.withColumn("Application_Number", F.col("Application_Number").cast("string")).join(
+            mapping, "Application_Number", "left"
+        )
     run_date = cast_or_null("Run_Date", "timestamp") if "Run_Date" in df.columns else F.lit(None).cast("timestamp")
     return df.select(
         F.col("Application_Number").cast("string").alias("Application_Number"),
