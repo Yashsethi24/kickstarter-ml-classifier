@@ -1,6 +1,35 @@
-claims_flagged = claims_flagged.withColumn(
-    "OM5_allot_date",
-    F.to_date(F.col("OM5_allot_date"), "M/d/yyyy")
+claims_flagged = claims_flagged.withColumnRenamed(
+    "OM5_allot_date", "OM5_alert_date"
 )
 
 claims_flagged.createOrReplaceTempView("claims_flagged")
+
+om5_timing_summary = spark.sql("""
+    WITH classified AS (
+        SELECT
+            CLM_YM,
+            APPLICATION_NUMBER,
+            CHARGES,
+            CASE
+                WHEN CAST(TRANS_DT AS DATE) IS NULL
+                  OR OM5_alert_date IS NULL
+                    THEN 'Unknown date'
+                WHEN CAST(TRANS_DT AS DATE) <= OM5_alert_date
+                    THEN 'On or before OM5 alert'
+                ELSE 'After OM5 alert'
+            END AS transaction_timing
+        FROM claims_flagged
+        WHERE om5_rollout_ind = 1
+    )
+    SELECT
+        CLM_YM,
+        transaction_timing,
+        COUNT(DISTINCT APPLICATION_NUMBER) AS application_count,
+        COUNT(*) AS transaction_count,
+        SUM(CHARGES) AS total_charges
+    FROM classified
+    GROUP BY CLM_YM, transaction_timing
+    ORDER BY CLM_YM, transaction_timing
+""")
+
+display(om5_timing_summary)
