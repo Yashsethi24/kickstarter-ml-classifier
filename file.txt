@@ -1,59 +1,6 @@
-import pandas as pd
-from pyspark.sql import functions as F
-
-om5_details_pd = (
-    df[["Application_Number", "Alert Date", "Action_status"]]
-    .dropna(subset=["Application_Number"])
-    .copy()
-)
-
-om5_details_pd["Application_Number"] = (
-    om5_details_pd["Application_Number"].astype(str)
-)
-
-om5_details_pd = om5_details_pd.drop_duplicates()
-
-# Multiple different records need a selection rule before joining.
-if om5_details_pd["Application_Number"].duplicated().any():
-    raise ValueError(
-        "OM5 has multiple records per application. "
-        "Choose whether to retain the earliest or latest allot record."
-    )
-
-om5_details = spark.createDataFrame(
-    [
-        (
-            app,
-            str(allot_date) if pd.notna(allot_date) else None,
-            str(status) if pd.notna(status) else None
-        )
-        for app, allot_date, status in
-        om5_details_pd.itertuples(index=False, name=None)
-    ],
-    schema="""
-        om5_application_number string,
-        OM5_allot_date string,
-        OM5_action_status string
-    """
-)
-
-# Remove columns from the previous OM5 join if already present.
-claims_flagged = (
-    claims_flagged
-    .drop("om5_rollout_ind", "OM5_allot_date", "OM5_action_status")
-    .join(
-        om5_details,
-        claims_flagged["APPLICATION_NUMBER"]
-        == om5_details["om5_application_number"],
-        "left"
-    )
-    .withColumn(
-        "om5_rollout_ind",
-        F.when(
-            F.col("om5_application_number").isNotNull(), 1
-        ).otherwise(0)
-    )
-    .drop("om5_application_number")
+claims_flagged = claims_flagged.withColumn(
+    "OM5_allot_date",
+    F.to_date(F.col("OM5_allot_date"), "M/d/yyyy")
 )
 
 claims_flagged.createOrReplaceTempView("claims_flagged")
