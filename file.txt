@@ -1,100 +1,173 @@
-import pandas as pd
-from pyspark.sql import functions as F
+E612315628
+E612315636
+E612313360
+E612312460
+E612315905
+E612315846
+E612315782
+E612315721
+E612315651
+E612315634
+E612315590
+E612315580
+E612315478
+E612315383
+E612314951
+E612314572
+E612313727
+E612313576
+E612313430
+E612313370
+E612312937
+E612312852
+E612312595
+E612312492
+E611312084
+E611312080
 
-# Keep only the application number and run date from pandas.
-hist_lookup_pd = hist_df[
-    ["Application_Number", "Run_Date"]
-].dropna(subset=["Application_Number"]).copy()
 
-hist_lookup_pd["Run_Date"] = pd.to_datetime(
-    hist_lookup_pd["Run_Date"],
-    errors="raise"
-)
+E612316087
+E612315670
+E612315488
+E612315907
+E612316145
+E612315822
+E612313146
+E612313668
+E612313693
+E612313563
+E612315227
+E612314659
+E612312333
+E612315250
+E612315338
+E612312638
+E612315401
+E612312501
+E612313559
+E612312617
+E612312369
+E612313061
+E612312348
+E612313521
+E612312379
+E612313192
+E612313013
+E612313154
+E612315208
+E612312802
+E612312541
+E612313335
+E612312403
+E612314520
+E612312420
+E612315139
+E612315245
+E612315443
+E612313174
+E612313203
+E612312577
+E612313545
+E612312295
+E612313690
+E612315242
+E611312075
 
-hist_lookup = spark.createDataFrame(
-    [
-        (
-            str(app),
-            run_date.strftime("%Y-%m-%d")
-            if pd.notna(run_date) else None
-        )
-        for app, run_date in
-        hist_lookup_pd.itertuples(index=False, name=None)
-    ],
-    schema="hist_application_number string, run_date_text string"
-)
 
-# One lookup row per application; claims remain at transaction level.
-hist_lookup = (
-    hist_lookup
-    .withColumn("Run_Date", F.to_date("run_date_text"))
-    .groupBy("hist_application_number")
-    .agg(F.min("Run_Date").alias("Run_Date"))
-)
-
-claims_with_run = (
-    claims_flagged
-    .join(
-        hist_lookup,
-        claims_flagged["APPLICATION_NUMBER"]
-        == hist_lookup["hist_application_number"],
-        "left"
-    )
-    .drop("hist_application_number")
-)
-
-claims_with_run.createOrReplaceTempView("claims_with_run")
-
-run_timing_details = spark.sql("""
-    WITH reference_dates AS (
-        SELECT
-            c.*,
-            CASE
-                WHEN Run_Date IS NOT NULL
-                    THEN CAST(Run_Date AS DATE)
-                WHEN
-                    DATEDIFF(
-                        CAST(earliest_action_date AS DATE),
-                        CAST(LOAD_DATE AS DATE)
-                    ) BETWEEN 0 AND 10
-                    OR
-                    DATEDIFF(
-                        CAST(earliest_action_date AS DATE),
-                        CAST(APPLICATION_DATE AS DATE)
-                    ) BETWEEN 0 AND 10
-                    THEN CAST(earliest_action_date AS DATE)
-            END AS reference_date
-        FROM claims_with_run c
-    )
-    SELECT
-        *,
-        DATEDIFF(
-            CAST(TRANS_DT AS DATE),
-            reference_date
-        ) AS days_from_reference,
-        CASE
-            WHEN CAST(TRANS_DT AS DATE) IS NULL
-              OR reference_date IS NULL
-                THEN 'Unknown date'
-            WHEN CAST(TRANS_DT AS DATE) <= reference_date
-                THEN 'On or before reference date'
-            ELSE 'After reference date'
-        END AS transaction_timing
-    FROM reference_dates
-""")
-
-run_timing_details.createOrReplaceTempView("run_timing_details")
-
-run_timing_summary = spark.sql("""
-    SELECT
-        CLM_YM,
-        transaction_timing,
-        COUNT(DISTINCT APPLICATION_NUMBER) AS application_count,
-        COUNT(*) AS transaction_count,
-        SUM(CHARGES) AS total_charges
-    FROM run_timing_details
-    GROUP BY CLM_YM, transaction_timing
-    ORDER BY CLM_YM, transaction_timing
-""")
-
-display(run_timing_summary)
+E612315670
+E612316056
+E612315478
+E612316143
+E612315877
+E612315595
+E612315634
+E612315721
+E612315488
+E612315590
+E612315580
+E612315638
+E612315628
+E612315990
+E612315782
+E612316145
+E612316087
+E612315905
+E612315636
+E612315651
+E612315822
+E612315846
+E612312455
+E612312492
+E612313146
+E612313335
+E612312873
+E612312359
+E612315008
+E612313358
+E612315046
+E612312348
+E612314951
+E612312577
+E612313370
+E612312318
+E612313563
+E612312908
+E612314659
+E612312638
+E612315250
+E612312541
+E612315401
+E612314363
+E612315332
+E612313576
+E612312460
+E612314572
+E612312289
+E612312501
+E612312369
+E612312617
+E612312508
+E612313727
+E612312403
+E612313788
+E612312379
+E612312420
+E612312548
+E612312477
+E612312604
+E612312758
+E612313013
+E612315139
+E612312852
+E612315443
+E612312853
+E612313360
+E612313192
+E612312937
+E612315185
+E612315208
+E612313174
+E612313061
+E612312295
+E612313521
+E612313545
+E612312333
+E612315242
+E612312595
+E612315383
+E612313430
+E612313668
+E612312802
+E612312844
+E611311893
+E611308720
+E611309403
+E611309335
+E611309151
+E611309896
+E611309018
+E611310637
+E611308690
+E611309222
+E611309069
+E611308982
