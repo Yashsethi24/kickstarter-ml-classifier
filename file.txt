@@ -1,74 +1,160 @@
-%sql
-WITH classified AS (
+strategy_timing_details = spark.sql("""
+WITH assigned AS (
     SELECT
-        CLM_YM,
-        APPLICATION_NUMBER,
-        CHARGES,
+        c.*,
         CASE
             WHEN om5_alert_ind = 1 THEN 'OM5'
-            WHEN autoblock_alert_ind = 1 THEN 'AUTO_BLOCK'
-            WHEN non_autoblock_alert_ind = 1 THEN 'NON_AUTO_BLOCK'
+            WHEN autoblock_alert_ind = 1 THEN 'Auto block'
+            WHEN non_autoblock_alert_ind = 1 THEN 'Non-auto block'
             WHEN tuidx_alert_ind = 1 THEN 'TUIDX'
-            WHEN offline_alert_ind = 1 THEN 'OFFLINE'
-            WHEN om5_alert_ind = 0
-             AND autoblock_alert_ind = 0
-             AND non_autoblock_alert_ind = 0
-             AND tuidx_alert_ind = 0
-             AND offline_alert_ind = 0
-                THEN 'NOT_ALLOTTED'
-            ELSE 'UNKNOWN'
+            WHEN offline_alert_ind = 1 THEN 'Offline'
         END AS strategy
-    FROM claims_with_run
+    FROM claims_with_run c
     WHERE CLM_YM IN (202609, 202610, 202611)
+),
+
+dated AS (
+    SELECT
+        *,
+        CASE strategy
+            WHEN 'OM5' THEN 1
+            WHEN 'Auto block' THEN 2
+            WHEN 'Non-auto block' THEN 3
+            WHEN 'TUIDX' THEN 4
+            WHEN 'Offline' THEN 5
+        END AS strategy_order,
+
+        DATEDIFF(
+            CAST(TRANS_DT AS DATE),
+            CAST(APPLICATION_DATE AS DATE)
+        ) AS days_from_application,
+
+        CASE
+            WHEN strategy = 'OM5'
+                THEN CAST(OM5_alert_date AS DATE)
+
+            WHEN strategy = 'Auto block' THEN
+                CASE
+                    WHEN Run_Date IS NOT NULL
+                        THEN CAST(Run_Date AS DATE)
+                    WHEN DATEDIFF(
+                        CAST(earliest_action_date AS DATE),
+                        CAST(APPLICATION_DATE AS DATE)
+                    ) BETWEEN 0 AND 10
+                        THEN CAST(earliest_action_date AS DATE)
+                END
+
+            WHEN strategy IN ('Non-auto block', 'TUIDX', 'Offline')
+                THEN CAST(earliest_action_date AS DATE)
+        END AS reference_date
+    FROM assigned
+    WHERE strategy IS NOT NULL
 )
 
 SELECT
-    CLM_YM,
-    COUNT(DISTINCT APPLICATION_NUMBER) AS num_apps,
-    CAST(SUM(CHARGES) AS DECIMAL(20, 2)) AS total_losses,
+    *,
+    DATEDIFF(
+        CAST(TRANS_DT AS DATE),
+        reference_date
+    ) AS days_from_reference,
 
-    COUNT(DISTINCT CASE WHEN strategy = 'OM5'
-        THEN APPLICATION_NUMBER END) AS num_om5,
-    CAST(SUM(CASE WHEN strategy = 'OM5'
-        THEN COALESCE(CHARGES, 0) ELSE 0 END)
-        AS DECIMAL(20, 2)) AS loss_om5,
+    CASE
+        WHEN days_from_application IS NULL THEN 'Unknown date'
+        WHEN days_from_application <= 0 THEN 'Day 0'
+        WHEN days_from_application = 1 THEN 'Day 1'
+        WHEN days_from_application = 2 THEN 'Day 2'
+        WHEN days_from_application = 3 THEN 'Day 3'
+        WHEN days_from_application = 4 THEN 'Day 4'
+        ELSE 'Day 5+'
+    END AS application_day_bucket,
 
-    COUNT(DISTINCT CASE WHEN strategy = 'AUTO_BLOCK'
-        THEN APPLICATION_NUMBER END) AS num_autoblock,
-    CAST(SUM(CASE WHEN strategy = 'AUTO_BLOCK'
-        THEN COALESCE(CHARGES, 0) ELSE 0 END)
-        AS DECIMAL(20, 2)) AS loss_autoblock,
+    CASE
+        WHEN CAST(TRANS_DT AS DATE) IS NULL
+          OR reference_date IS NULL
+            THEN 'Unknown date'
+        WHEN CAST(TRANS_DT AS DATE) <= reference_date
+            THEN 'On or before'
+        ELSE 'After'
+    END AS transaction_timing
+FROM dated
+""")
 
-    COUNT(DISTINCT CASE WHEN strategy = 'NON_AUTO_BLOCK'
-        THEN APPLICATION_NUMBER END) AS num_non_autoblock,
-    CAST(SUM(CASE WHEN strategy = 'NON_AUTO_BLOCK'
-        THEN COALESCE(CHARGES, 0) ELSE 0 END)
-        AS DECIMAL(20, 2)) AS loss_non_autoblock,
+strategy_timing_details.createOrReplaceTempView(
+    "strategy_timing_details"
+)
 
-    COUNT(DISTINCT CASE WHEN strategy = 'TUIDX'
-        THEN APPLICATION_NUMBER END) AS num_tuidx,
-    CAST(SUM(CASE WHEN strategy = 'TUIDX'
-        THEN COALESCE(CHARGES, 0) ELSE 0 END)
-        AS DECIMAL(20, 2)) AS loss_tuidx,
 
-    COUNT(DISTINCT CASE WHEN strategy = 'OFFLINE'
-        THEN APPLICATION_NUMBER END) AS num_offline,
-    CAST(SUM(CASE WHEN strategy = 'OFFLINE'
-        THEN COALESCE(CHARGES, 0) ELSE 0 END)
-        AS DECIMAL(20, 2)) AS loss_offline,
+from pyspark.sql import functions as F
 
-    COUNT(DISTINCT CASE WHEN strategy = 'NOT_ALLOTTED'
-        THEN APPLICATION_NUMBER END) AS num_not_allotted,
-    CAST(SUM(CASE WHEN strategy = 'NOT_ALLOTTED'
-        THEN COALESCE(CHARGES, 0) ELSE 0 END)
-        AS DECIMAL(20, 2)) AS total_missed_loss,
+def build_timing_pivot(source, bucket_column, buckets):
+    charge = F.coalesce(
+        F.col("CHARGES").cast("decimal(20, 2)"),
+        F.lit(0).cast("decimal(20, 2)")
+    )
 
-    COUNT(DISTINCT CASE WHEN strategy = 'UNKNOWN'
-        THEN APPLICATION_NUMBER END) AS num_unknown,
-    CAST(SUM(CASE WHEN strategy = 'UNKNOWN'
-        THEN COALESCE(CHARGES, 0) ELSE 0 END)
-        AS DECIMAL(20, 2)) AS loss_unknown
+    metrics = []
 
-FROM classified
-GROUP BY CLM_YM
-ORDER BY CLM_YM;
+    for bucket_value, prefix in buckets:
+        condition = F.col(bucket_column) == bucket_value
+
+        metrics.extend([
+            F.countDistinct(
+                F.when(condition, F.col("APPLICATION_NUMBER"))
+            ).alias(f"{prefix}_apps"),
+
+            F.count(
+                F.when(condition, F.lit(1))
+            ).alias(f"{prefix}_transactions"),
+
+            F.sum(
+                F.when(condition, charge).otherwise(
+                    F.lit(0).cast("decimal(20, 2)")
+                )
+            ).alias(f"{prefix}_charges")
+        ])
+
+    # Calculate totals directly, because applications can span buckets.
+    metrics.extend([
+        F.countDistinct("APPLICATION_NUMBER").alias("total_apps"),
+        F.count("*").alias("total_transactions"),
+        F.sum(charge).alias("total_charges")
+    ])
+
+    return (
+        source
+        .groupBy("strategy_order", "strategy", "CLM_YM")
+        .agg(*metrics)
+        .orderBy("strategy_order", "CLM_YM")
+        .drop("strategy_order")
+    )
+
+
+application_day_pivot = build_timing_pivot(
+    strategy_timing_details,
+    "application_day_bucket",
+    [
+        ("Day 0", "day_0"),
+        ("Day 1", "day_1"),
+        ("Day 2", "day_2"),
+        ("Day 3", "day_3"),
+        ("Day 4", "day_4"),
+        ("Day 5+", "day_5_plus"),
+        ("Unknown date", "unknown")
+    ]
+)
+
+strategy_event_pivot = build_timing_pivot(
+    strategy_timing_details,
+    "transaction_timing",
+    [
+        ("On or before", "on_or_before"),
+        ("After", "after"),
+        ("Unknown date", "unknown")
+    ]
+)
+
+application_day_pivot.createOrReplaceTempView("application_day_pivot")
+strategy_event_pivot.createOrReplaceTempView("strategy_event_pivot")
+
+display(application_day_pivot)
+display(strategy_event_pivot)
