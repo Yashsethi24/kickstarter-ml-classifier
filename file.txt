@@ -1,23 +1,23 @@
-import pandas as pd
-from datetime import datetime
-from zoneinfo import ZoneInfo
+display(
+    monthly_strategy_summary
+    .filter(F.col("CLM_YM").cast("int") == 202612)
+    .select("CLM_YM", "loss_om5")
+)
 
-current_month = pd.Timestamp(
-    datetime.now(ZoneInfo("America/New_York")).date()
-).to_period("M")
+display(
+    application_day_pivot
+    .filter(
+        (F.col("CLM_YM").cast("int") == 202612)
+        & (F.col("strategy") == "OM5")
+    )
+    .select("CLM_YM", "strategy", "total_charges")
+)
 
-REPORT_MONTHS = [
-    int((current_month - offset).strftime("%Y%m"))
-    for offset in range(4)
-]
-
-report_months_sql = ", ".join(map(str, REPORT_MONTHS))
-
-strategy_timing_details = spark.sql(f"""
-    -- Your existing query
-    ...
-    WHERE CLM_YM IN ({report_months_sql})
-    ...
-""")
-
-F.col("CLM_YM").cast("int").isin(REPORT_MONTHS)
+display(
+    transaction_distribution
+    .filter(
+        (F.col("CLM_YM").cast("int") == 202612)
+        & (F.col("strategy") == "OM5")
+    )
+    .select("CLM_YM", "strategy", "total_charges")
+)
