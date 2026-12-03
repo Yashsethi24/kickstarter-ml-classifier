@@ -1,42 +1,541 @@
+import pandas as pd
+from decimal import Decimal
+from html import escape
 from pyspark.sql import functions as F
 
-strategy_order = (
-    F.when(F.col("strategy") == "OM5", 1)
-    .when(F.col("strategy") == "Auto block", 2)
-    .when(F.col("strategy") == "Non-auto block", 3)
-    .when(F.col("strategy") == "TUIDX", 4)
-    .when(F.col("strategy") == "Offline", 5)
-    .otherwise(6)
+# ==========================================================
+# 1. Reporting settings
+# ==========================================================
+
+REPORT_MONTHS = [202609, 202610, 202611]
+
+STRATEGIES = [
+    ("OM5", "om5"),
+    ("Auto block", "autoblock"),
+    ("Non-auto block", "non_autoblock"),
+    ("TUIDX", "tuidx"),
+    ("Offline", "offline"),
+    ("Not allotted", "not_allotted"),
+    ("Unknown", "unknown")
+]
+
+STRATEGY_ORDER = {
+    name: position
+    for position, (name, _) in enumerate(STRATEGIES, start=1)
+}
+
+flag_columns = [
+    "om5_alert_ind",
+    "autoblock_alert_ind",
+    "non_autoblock_alert_ind",
+    "tuidx_alert_ind",
+    "offline_alert_ind"
+]
+
+all_zero = F.lit(True)
+
+for column in flag_columns:
+    all_zero = all_zero & (F.col(column) == 0)
+
+strategy_expression = (
+    F.when(F.col("om5_alert_ind") == 1, "OM5")
+    .when(F.col("autoblock_alert_ind") == 1, "Auto block")
+    .when(F.col("non_autoblock_alert_ind") == 1, "Non-auto block")
+    .when(F.col("tuidx_alert_ind") == 1, "TUIDX")
+    .when(F.col("offline_alert_ind") == 1, "Offline")
+    .when(all_zero, "Not allotted")
+    .otherwise("Unknown")
 )
 
-transaction_distribution = (
-    application_day_pivot
-    .select(
-        "strategy",
-        "CLM_YM",
-        "day_0_charges",
-        "day_1_charges",
-        "day_2_charges",
-        "day_3_charges",
-        "day_4_charges",
-        "day_5_plus_charges",
-        "total_charges"
+# Preserve the existing claim transaction rows.
+report_base = (
+    claims_with_run
+    .filter(F.col("CLM_YM").cast("int").isin(REPORT_MONTHS))
+    .withColumn("report_strategy", strategy_expression)
+    .withColumn(
+        "report_charge",
+        F.coalesce(
+            F.col("CHARGES").cast("decimal(20, 2)"),
+            F.lit(0).cast("decimal(20, 2)")
+        )
     )
-    .orderBy(F.col("CLM_YM").desc(), strategy_order.asc())
 )
 
-transaction_before_after = (
-    strategy_event_pivot
-    .select(
-        "strategy",
-        "CLM_YM",
-        "on_or_before_charges",
-        "after_charges",
-        "unknown_charges",
-        "total_charges"
+# ==========================================================
+# 2. Monthly loss and strategy summary
+# ==========================================================
+
+summary_metrics = [
+    F.countDistinct("APPLICATION_NUMBER").alias("num_apps"),
+    F.sum("report_charge").alias("total_losses")
+]
+
+for strategy_name, prefix in STRATEGIES:
+    condition = F.col("report_strategy") == strategy_name
+
+    loss_column = (
+        "total_missed_loss"
+        if prefix == "not_allotted"
+        else f"loss_{prefix}"
     )
-    .orderBy(F.col("CLM_YM").desc(), strategy_order.asc())
+
+    summary_metrics.extend([
+        F.countDistinct(
+            F.when(condition, F.col("APPLICATION_NUMBER"))
+        ).alias(f"num_{prefix}"),
+
+        F.sum(
+            F.when(condition, F.col("report_charge"))
+            .otherwise(F.lit(0).cast("decimal(20, 2)"))
+        ).alias(loss_column)
+    ])
+
+monthly_strategy_summary = (
+    report_base
+    .groupBy("CLM_YM")
+    .agg(*summary_metrics)
+    .orderBy(F.col("CLM_YM").desc())
 )
 
-display(transaction_distribution)
-display(transaction_before_after)
+monthly_strategy_summary.createOrReplaceTempView(
+    "monthly_strategy_summary"
+)
+
+# ==========================================================
+# 3. Select report columns
+# ==========================================================
+
+summary_labels = {
+    "CLM_YM": "Claim Month",
+    "num_apps": "Applications",
+    "total_losses": "Total Losses",
+    "num_om5": "OM5 Apps",
+    "loss_om5": "OM5 Loss",
+    "num_autoblock": "Auto Block Apps",
+    "loss_autoblock": "Auto Block Loss",
+    "num_non_autoblock": "Non Auto Block Apps",
+    "loss_non_autoblock": "Non Auto Block Loss",
+    "num_tuidx": "TUIDX Apps",
+    "loss_tuidx": "TUIDX Loss",
+    "num_offline": "Offline Apps",
+    "loss_offline": "Offline Loss",
+    "num_not_allotted": "Not Allotted Apps",
+    "total_missed_loss": "Total Missed Loss",
+    "num_unknown": "Unknown Apps",
+    "loss_unknown": "Unknown Loss"
+}
+
+distribution_labels = {
+    "strategy": "Strategy",
+    "CLM_YM": "Claim Month",
+    "day_0_charges": "Day 0",
+    "day_1_charges": "Day 1",
+    "day_2_charges": "Day 2",
+    "day_3_charges": "Day 3",
+    "day_4_charges": "Day 4",
+    "day_5_plus_charges": "Day 5+",
+    "total_charges": "Total Charges"
+}
+
+timing_labels = {
+    "strategy": "Strategy",
+    "CLM_YM": "Claim Month",
+    "on_or_before_charges": "On or Before",
+    "after_charges": "After",
+    "unknown_charges": "Unknown Date",
+    "total_charges": "Total Charges"
+}
+
+merchant_labels = {
+    "CLM_YM": "Claim Month",
+    "merchant_rank": "Rank",
+    "merchant_clean": "Merchant",
+    "application_count": "Applications",
+    "transaction_count": "Transactions",
+    "total_charges": "Total Charges"
+}
+
+
+def prepare_report_data(spark_df, labels):
+    pdf = (
+        spark_df
+        .filter(F.col("CLM_YM").cast("int").isin(REPORT_MONTHS))
+        .select(*labels.keys())
+        .toPandas()
+    )
+
+    pdf["CLM_YM"] = pd.to_numeric(
+        pdf["CLM_YM"], errors="raise"
+    ).astype("int64")
+
+    sort_columns = ["CLM_YM"]
+    ascending = [False]
+
+    if "strategy" in pdf.columns:
+        pdf["_strategy_order"] = (
+            pdf["strategy"].map(STRATEGY_ORDER).fillna(99)
+        )
+        sort_columns.append("_strategy_order")
+        ascending.append(True)
+
+    if "merchant_rank" in pdf.columns:
+        sort_columns.append("merchant_rank")
+        ascending.append(True)
+
+    return (
+        pdf.sort_values(sort_columns, ascending=ascending)
+        .drop(columns=["_strategy_order"], errors="ignore")
+        .reset_index(drop=True)
+    )
+
+
+summary_pd = prepare_report_data(
+    monthly_strategy_summary, summary_labels
+)
+
+distribution_pd = prepare_report_data(
+    transaction_distribution, distribution_labels
+)
+
+timing_pd = prepare_report_data(
+    transaction_before_after, timing_labels
+)
+
+merchants_pd = prepare_report_data(
+    top_5_merchants, merchant_labels
+)
+
+# ==========================================================
+# 4. Validate report totals
+# ==========================================================
+
+def money(value):
+    return Decimal("0") if pd.isna(value) else Decimal(str(value))
+
+
+loss_columns = [
+    "total_missed_loss" if prefix == "not_allotted" else f"loss_{prefix}"
+    for _, prefix in STRATEGIES
+]
+
+for _, row in summary_pd.iterrows():
+    allocated_losses = sum(
+        (money(row[column]) for column in loss_columns),
+        Decimal("0")
+    )
+
+    if abs(allocated_losses - money(row["total_losses"])) > Decimal("0.01"):
+        raise ValueError(
+            f"Monthly strategy losses do not reconcile for {row['CLM_YM']}."
+        )
+
+
+def totals_by_strategy(pdf):
+    if pdf.duplicated(["CLM_YM", "strategy"]).any():
+        raise ValueError("Timing report contains duplicate month/strategy rows.")
+
+    return {
+        (int(row["CLM_YM"]), row["strategy"]): money(row["total_charges"])
+        for _, row in pdf.iterrows()
+    }
+
+
+distribution_totals = totals_by_strategy(distribution_pd)
+timing_totals = totals_by_strategy(timing_pd)
+
+if distribution_totals.keys() != timing_totals.keys():
+    raise ValueError("The two timing reports contain different populations.")
+
+for key in distribution_totals:
+    if abs(distribution_totals[key] - timing_totals[key]) > Decimal("0.01"):
+        raise ValueError(f"Timing report totals do not reconcile for {key}.")
+
+# Check each timing population against the monthly strategy summary.
+for _, row in summary_pd.iterrows():
+    month = int(row["CLM_YM"])
+
+    for strategy_name, prefix in STRATEGIES[:5]:
+        expected = money(row[f"loss_{prefix}"])
+        actual = distribution_totals.get(
+            (month, strategy_name), Decimal("0")
+        )
+
+        if abs(actual - expected) > Decimal("0.01"):
+            raise ValueError(
+                f"Timing and monthly summary totals differ for "
+                f"{month}, {strategy_name}."
+            )
+
+# Before/after buckets must include all charges, including unknown dates.
+for _, row in timing_pd.iterrows():
+    bucket_total = sum(
+        (
+            money(row[column])
+            for column in [
+                "on_or_before_charges",
+                "after_charges",
+                "unknown_charges"
+            ]
+        ),
+        Decimal("0")
+    )
+
+    if abs(bucket_total - money(row["total_charges"])) > Decimal("0.01"):
+        raise ValueError(
+            f"Before/after buckets do not reconcile for "
+            f"{row['CLM_YM']}, {row['strategy']}."
+        )
+
+for month, rows in merchants_pd.groupby("CLM_YM"):
+    ranks = pd.to_numeric(
+        rows["merchant_rank"], errors="raise"
+    ).tolist()
+
+    if ranks != list(range(1, len(rows) + 1)) or len(rows) > 5:
+        raise ValueError(f"Invalid merchant rankings for {month}.")
+
+# ==========================================================
+# 5. Reusable HTML table formatter
+# ==========================================================
+
+def render_table(pdf, labels):
+    if pdf.empty:
+        return "<p>No records available for this reporting period.</p>"
+
+    header_cells = []
+
+    for column, label in labels.items():
+        alignment = (
+            "left" if column in ["strategy", "merchant_clean", "CLM_YM"]
+            else "right"
+        )
+
+        header_cells.append(f"""
+            <th style="
+                background-color:#548235;
+                color:#FFFFFF;
+                padding:9px 10px;
+                border:1px solid #D9E2D0;
+                text-align:{alignment};
+            ">{escape(label)}</th>
+        """)
+
+    body_rows = []
+    previous_month = None
+
+    for position, (_, row) in enumerate(pdf.iterrows()):
+        month = int(row["CLM_YM"])
+        new_month = previous_month is not None and month != previous_month
+        background = "#FFFFFF" if position % 2 == 0 else "#F2F6EF"
+        top_border = "2px solid #A9C18E" if new_month else "1px solid #D9E2D0"
+
+        cells = []
+
+        for column in labels:
+            value = row[column]
+
+            is_amount = (
+                column.endswith("_charges")
+                or column.startswith("loss_")
+                or column in ["total_losses", "total_missed_loss"]
+            )
+
+            is_count = (
+                column.startswith("num_")
+                or column in [
+                    "application_count",
+                    "transaction_count",
+                    "merchant_rank"
+                ]
+            )
+
+            if pd.isna(value):
+                text = "—"
+            elif column == "CLM_YM":
+                text = pd.to_datetime(
+                    str(month), format="%Y%m"
+                ).strftime("%b %Y")
+            elif is_amount:
+                text = f"{money(value):,.2f}"
+            elif is_count:
+                text = f"{int(value):,}"
+            else:
+                text = str(value)
+
+            emphasized = column in [
+                "total_losses",
+                "total_charges",
+                "total_missed_loss"
+            ]
+
+            alignment = (
+                "left" if column in ["strategy", "merchant_clean", "CLM_YM"]
+                else "right"
+            )
+
+            cells.append(f"""
+                <td style="
+                    padding:8px 10px;
+                    border:1px solid #D9E2D0;
+                    border-top:{top_border};
+                    text-align:{alignment};
+                    background-color:{'#E2EFDA' if emphasized else background};
+                    font-weight:{'bold' if emphasized else 'normal'};
+                ">{escape(text)}</td>
+            """)
+
+        body_rows.append("<tr>" + "".join(cells) + "</tr>")
+        previous_month = month
+
+    return f"""
+        <table cellpadding="0" cellspacing="0" style="
+            border-collapse:collapse;
+            font-family:Arial,Helvetica,sans-serif;
+            font-size:12px;
+            width:100%;
+        ">
+            <thead><tr>{''.join(header_cells)}</tr></thead>
+            <tbody>{''.join(body_rows)}</tbody>
+        </table>
+    """
+
+
+def report_section(title, description, table_html, notes):
+    return f"""
+        <h2 style="
+            color:#548235;
+            font-size:18px;
+            margin:28px 0 8px;
+        ">{escape(title)}</h2>
+
+        <p>{escape(description)}</p>
+
+        {table_html}
+
+        <p style="font-size:11px;color:#666666;">
+            {escape(notes)}
+        </p>
+    """
+
+# ==========================================================
+# 6. Build the report in the requested order
+# ==========================================================
+
+summary_table_html = render_table(summary_pd, summary_labels)
+distribution_table_html = render_table(
+    distribution_pd, distribution_labels
+)
+before_after_table_html = render_table(timing_pd, timing_labels)
+merchant_table_html = render_table(merchants_pd, merchant_labels)
+
+available_months = sorted(
+    set(summary_pd["CLM_YM"])
+    | set(distribution_pd["CLM_YM"])
+    | set(timing_pd["CLM_YM"])
+    | set(merchants_pd["CLM_YM"]),
+    reverse=True
+)
+
+report_period = ", ".join(
+    pd.to_datetime(str(month), format="%Y%m").strftime("%b %Y")
+    for month in available_months
+) or "No reporting months"
+
+sections = [
+    report_section(
+        "1. Monthly Loss and Strategy Summary",
+        "Application counts and claim losses allocated by strategy priority.",
+        summary_table_html,
+        "Total Missed Loss represents charges where all five strategy "
+        "indicators are zero. Unknown represents missing or unexpected "
+        "indicators that prevent classification. Application counts are "
+        "distinct within each month and category."
+    ),
+
+    report_section(
+        "2. Transaction Distribution from Application Date",
+        "Claim charges grouped by days from application to transaction.",
+        distribution_table_html,
+        "Day 0 includes transactions on or before application date. "
+        "Day 5+ includes differences of five or more calendar days. "
+        "Total Charges includes unknown-date charges, which are not "
+        "displayed as a separate day column."
+    ),
+
+    report_section(
+        "3. Transactions Before and After Strategy Action",
+        "Claim charges split around the applicable strategy reference date.",
+        before_after_table_html,
+        "OM5 uses its alert date. Auto block uses Run Date, falling back "
+        "to earliest action date only when it is 0–10 days after application. "
+        "Non-auto block, TUIDX and Offline use earliest action date. "
+        "On or Before includes the reference date. Unknown Date includes "
+        "missing transaction dates or missing qualifying reference dates."
+    ),
+
+    report_section(
+        "4. Top Five Merchants by Claim Month",
+        "Merchants ranked by total claim charges across all strategies.",
+        merchant_table_html,
+        "Merchant names are cleaned using the agreed uppercase, character "
+        "removal, whitespace and merchant-standardization rules. Blank "
+        "merchant names are excluded. Rankings restart each month; ties "
+        "in charges are ordered alphabetically."
+    )
+]
+
+report_html = f"""
+<div style="
+    font-family:Arial,Helvetica,sans-serif;
+    font-size:13px;
+    color:#222222;
+    line-height:1.5;
+">
+    <h1 style="
+        color:#375623;
+        font-size:24px;
+        margin-bottom:6px;
+    ">
+        Amazon Application Fraud Loss Report
+    </h1>
+
+    <p style="color:#666666;margin-top:0;">
+        <b>Claim Months:</b> {escape(report_period)}
+    </p>
+
+    <p>
+        This report summarizes monthly claim losses, strategy allocation,
+        transaction timing and the merchants with the highest charges.
+        Months are shown from latest to earliest.
+    </p>
+
+    <p>
+        <b>Strategy Priority:</b>
+        OM5 → Auto block → Non-auto block → TUIDX → Offline.
+        Each transaction is assigned to the first matching strategy.
+    </p>
+
+    {''.join(sections)}
+
+    <p style="
+        border-top:1px solid #D9E2D0;
+        padding-top:12px;
+        margin-top:24px;
+        font-size:11px;
+        color:#666666;
+    ">
+        <b>Date Basis:</b> Application Date uses the existing enriched
+        field, currently populated from FIQM Load Date.
+        Amounts represent the sum of CHARGES on the existing claim
+        transaction rows. The timing tables cover the five allocated
+        strategies; the monthly summary also includes not-allotted
+        and unknown records.
+    </p>
+</div>
+"""
+
+# Display inside Databricks.
+displayHTML(report_html)
+
+# Reuse in your existing email notification code.
+email_report_html = report_html
