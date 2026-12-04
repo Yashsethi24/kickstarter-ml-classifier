@@ -1,87 +1,17 @@
-from functools import reduce
+Hello Mary,
 
-# Uses the same reporting population as the monthly summary.
-opening_month_base = (
-    report_base
-    .withColumn(
-        "open_month",
-        F.coalesce(
-            F.date_format(
-                F.expr("TRY_CAST(OPEN_DT AS DATE)"),
-                "yyyy-MM"
-            ),
-            F.lit("Unknown")
-        )
-    )
-    .withColumn("claim_month", F.col("CLM_YM").cast("int"))
-)
+The Trustev fix is scheduled to go live on December 7. Following the implementation, the expected application decisioning is as follows:
 
-claim_months = sorted(REPORT_MONTHS, reverse=True)
+- Fail: Applications with a Trustev Fail recommendation or a score of 200 or above should be declined.
+- Review: Applications with a Trustev score between 191 and 199 should be routed to the review queue.
+- Pass: Applications with a Trustev Pass recommendation or a score of 190 or below should be passed.
 
-opening_month_pivot = (
-    opening_month_base
-    .groupBy("open_month")
-    .pivot("claim_month", claim_months)
-    .agg(F.sum("report_charge"))
-    .fillna(0)
-)
+We would appreciate your team's support with post-deployment monitoring, starting December 7, in the following areas:
 
-# Suffix allows your existing HTML formatter to format amounts.
-for month in claim_months:
-    opening_month_pivot = opening_month_pivot.withColumnRenamed(
-        str(month), f"{month}_charges"
-    )
+- Exception monitoring: If you identify any applications with a Trustev score of 200 or above that are being passed or routed to any of the OM5 queues, please notify us at the earliest opportunity and share the corresponding Trustev or MBNA application numbers.
+- Daily alert tracking: For applications with Trustev scores between 191 and 199 routed to the OM5 review queues, we would appreciate receiving a daily list of all such alerts, including the application numbers, to help us monitor the effectiveness of the fix.
 
-amount_columns = [
-    f"{month}_charges" for month in claim_months
-]
+Thank you for your support. Please let us know if you need any additional details or clarification.
 
-opening_month_pivot = (
-    opening_month_pivot
-    .withColumn(
-        "total_charges",
-        reduce(
-            lambda left, right: left + right,
-            [F.col(column) for column in amount_columns]
-        )
-    )
-    .orderBy(
-        (F.col("open_month") == "Unknown").asc(),
-        F.col("open_month").desc()
-    )
-)
-
-opening_month_labels = {"open_month": "Opening Month"}
-
-opening_month_labels.update({
-    f"{month}_charges": pd.to_datetime(
-        str(month), format="%Y%m"
-    ).strftime("%b %Y")
-    for month in claim_months
-})
-
-opening_month_labels["total_charges"] = "Total Charges"
-
-opening_month_pd = (
-    opening_month_pivot
-    .select(*opening_month_labels.keys())
-    .toPandas()
-)
-
-opening_month_table_html = render_table(
-    opening_month_pd,
-    opening_month_labels
-)
-
-
-sections.insert(
-    1,
-    report_section(
-        "1A. Claim Losses by Account Opening Month",
-        "Rows show account opening month; columns show claim month. "
-        "Values represent the sum of claim charges.",
-        opening_month_table_html,
-        "Opening months are shown from latest to earliest. "
-        "Missing or unrecognized opening dates appear under Unknown."
-    )
-)
+Thanks,
+Yash
