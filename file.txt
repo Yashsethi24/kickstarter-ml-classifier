@@ -1,21 +1,7 @@
-subject = f"Amazon Application Fraud Loss Report | {report_period}"
+Hello Ahmet,
 
-message_list = [
-    "<p>Hi Team,</p>",
-    "<p>Please find below the latest Amazon application fraud loss report.</p>",
-    report_html,
-    "<p>Thanks,</p>"
-]
+I'm encountering the issue shown in the screenshot below while trying to log in to the TransUnion portal. I've tried using different browsers and clearing the cache and cookies, but the issue persists.
 
-if globals().get("recipient_list"):
-    notification.multiline_notification(
-        message_list=message_list,
-        subject=subject,
-        recipient_list=recipient_list,
-        data_frame=None
-    )
+Could you please have the technical team look into this?
 
-    print("Amazon fraud loss report notification completed.")
-
-else:
-    print("Email not sent: recipient_list is empty or undefined.")
+Thank you.
