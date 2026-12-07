@@ -1,222 +1,354 @@
-E612329185
-E612329144
-E612329137
-E612329033
-E612328996
-E612328709
-E612328669
-E612328452
-E612328358
-E612328334
-E612326486
-E612326394
-E612326250
-E612326153
-E612326028
-E612325960
-E612325917
-E612325749
-E612325640
-E612323692
-E612323631
-E612323625
-E612323612
-E612323596
-E612323570
-E612323463
-E612323428
-E612323421
-E612323395
-E612323388
-E612323316
-E612323305
-E612323276
-E612322911
-E612320751
-E612322875
-E612322822
-E612322786
-E612322775
-E612322739
-E612322476
-E612321409
-E612321281
-E612322059
-E612321188
-E612320744
-E612320611
-E612320400
-E612320283
-E612320177
-E612320154
-E612320111
-E612319953
-E612321438
-E612321417
-E612321391
-E612321359
-E612321293
-E612321248
-E612321225
-E612321211
-E612321055
-E612320966
-E612320677
-E612320632
-E612320557
-E612320457
-E612320407
-E612320336
-E612320287
-E612320244
-E612320201
-E612320022
-E612319800
-E612320045
-E612319965
-E612319793
-E612319846
-E612319819
-E612319567
-E612319044
+# Databricks notebook source
+# MAGIC %md
+# MAGIC # TransUnion / FIQM score monitoring
+# MAGIC Save CSV exports in INPUT_FOLDER, then Run all. Review configuration first.
+# MAGIC Monthly and daily volumes use the first observed TU transaction per request ID.
+
+# COMMAND ----------
+from pathlib import Path
+from datetime import datetime
+from html import escape
+import re
+import pandas as pd
+
+INPUT_FOLDER = "/Workspace/Users/yash.sethi@td.com/TransUnion/Monitoring"
+FIQM_TABLE = "hive_metastore.fiqm.applications"
+REPORT_TIMEZONE = "America/New_York"  # Eastern time; input timestamps are parsed as UTC.
+DAILY_START = "2026-12-07"
+FIX_EFFECTIVE = "2026-12-08 00:00:00"  # User-selected monitoring cutoff; deployment time unknown.
+PORTFOLIO = "Amazon MBNA"  # Or "All MBNA"; CSVs must cover the same population.
+AMAZON_TRANSIT = "AMAZXX"  # From screenshot; verify exact value in your environment.
+# FIQM APPLICATION_DATE is a date, so matching cannot establish arrival time.
+# Default allows the TU calendar day and the following day; tune after reviewing pairs.
+MATCH_MIN_DAY_LAG = 0
+MATCH_MAX_DAY_LAG = 1
+# Screenshot uses name + postal, with phone disabled. Optional stronger matching:
+REQUIRE_PHONE = False
+
+ID_COL = "Case Number/Request ID"
+TIMESTAMP_COL = "Transaction Timestamp"
+SCORE_COL = "Score"
+FIRST_COL = "Customer Std Address First Name"
+LAST_COL = "Customer Std Address Last Name"
+POSTAL_COL = "Customer Std Address Postal Code"
+PHONE_COL = "Customer Phone Number"
+SCORE_GROUPS = ["0-190", "191-199", "200+", "Missing/invalid", "Conflicting scores"]
+
+# COMMAND ----------
+def normalized_name(first, last):
+    return ((first.fillna("") + last.fillna("")).str.lower()
+            .str.replace(r"[^a-z0-9]", "", regex=True))
 
 
-
-E612328868
-E612328658
-E612328685
-E612328837
-E612328277
-E612326035
-E612325943
-E612326429
-E612328235
-E612328316
-E612328291
-E612328240
-E612326159
-E612328342
-E612328127
-E612328212
-E612323993
-E612324814
-E612325050
-E612324646
-E612325556
-E612325367
-E612325623
-E612323433
-E612325166
-E612325538
-E612324000
-E612325816
-E612323614
-E612324644
-E612323449
-E612325033
-E612323979
-E612325495
-E612325053
-E612325669
-E612324654
-E612323661
-E612325598
-E612324009
-E612324477
-E612324157
-E612324920
-E612325433
-E612322886
-E612322874
-E612321370
-E612322420
-E612322800
-E612322111
-E612322864
-E612321308
-E612321268
-E612322578
-E612321480
-E612323086
-E612321490
-E612321820
-E612322788
-E612322584
-E612322926
-E612322985
-E612321405
-E612320732
-E612322067
-E612322999
-E612321203
-E612322124
-E612322186
-E612320756
-E612322242
-E612322300
-E612321185
-E612320864
-E612321325
-E612322443
-E612322500
-E612322459
-E612322389
-E612321244
-E612322501
-E612320037
-E612319018
-E612320221
-E612320285
-E612319208
-E612319425
-E612319027
-E612319861
-E612319913
-E612319006
+def normalize_postal(series):
+    return series.fillna("").str.upper().str.replace(r"\s+", "", regex=True)
 
 
-E612328985
-E612328748
-E612329081
-E612328565
-E612329127
-E612329154
-E612325884
-E612326405
-E612326227
-E612328432
-E612328409
-E612328170
-E612328092
-E612325540
-E612324111
-E612324123
-E612324998
-E612324687
-E612324594
-E612323398
-E612324007
-E612324517
-E612324118
-E612325746
-E612324165
-E612322646
-E612323239
-E612321133
-E612320805
-E612321517
-E612321655
-E612323246
-E612320704
-E612321948
-E612322983
-E612320693
-E612323092
-E612320423
-E612319490
-E612319649
-E612320301
-E612319014
-E612319514
-E612320404
-E612319712
+def normalize_phone(series):
+    return series.fillna("").str.replace(r"[^0-9]", "", regex=True)
+
+
+def prepare_tu(raw):
+    """Return one row per request, plus excluded rows and source quality counts."""
+    required = [ID_COL, TIMESTAMP_COL, SCORE_COL, FIRST_COL, LAST_COL, POSTAL_COL]
+    if REQUIRE_PHONE:
+        required.append(PHONE_COL)
+    missing = sorted(set(required) - set(raw.columns))
+    if missing:
+        raise ValueError(f"CSV columns missing: {missing}")
+    df = raw.copy()
+    df[ID_COL] = df[ID_COL].astype("string").str.strip()
+    df["tu_timestamp"] = pd.to_datetime(df[TIMESTAMP_COL], utc=True, errors="coerce", format="mixed")
+    invalid_id = df[ID_COL].isna() | df[ID_COL].eq("")
+    invalid_date = df["tu_timestamp"].isna()
+    rejected = df.loc[invalid_id | invalid_date].copy()
+    rejected["rejection_reason"] = ""
+    rejected.loc[invalid_id, "rejection_reason"] += "Missing request ID; "
+    rejected.loc[invalid_date, "rejection_reason"] += "Invalid timestamp; "
+    df = df.loc[~(invalid_id | invalid_date)].copy()
+    if df.empty:
+        raise ValueError("No rows with both a valid request ID and timestamp.")
+    df["score"] = pd.to_numeric(df[SCORE_COL], errors="coerce")
+    df["score"] = df["score"].where(
+        df["score"].ge(0) & df["score"].mod(1).eq(0) & df["score"].lt(float("inf")))
+    df["match_name"] = normalized_name(df[FIRST_COL], df[LAST_COL])
+    df["match_postal"] = normalize_postal(df[POSTAL_COL])
+    df["match_phone"] = normalize_phone(df[PHONE_COL]) if PHONE_COL in df else ""
+    # Distinct files often overlap. Count repeated exports once; retain all
+    # substantive versions for the request-level conflict checks below.
+    df = df.sort_values(["tu_timestamp", "source_file", "source_row"], kind="stable")
+    grouped = df.groupby(ID_COL, sort=False)
+    stats = grouped.agg(
+        export_rows=(ID_COL, "size"),
+        distinct_valid_scores=("score", "nunique"),
+        score=("score", "min"),
+        name_versions=("match_name", "nunique"),
+        postal_versions=("match_postal", "nunique"),
+        phone_versions=("match_phone", "nunique"),
+    )
+    # Score can be absent in one export and populated in another. Use the sole
+    # valid score if there is one; never arbitrarily pick among conflicting scores.
+    base = df.drop_duplicates(ID_COL, keep="first").drop(columns="score")
+    base = base.merge(stats, on=ID_COL, how="left", validate="one_to_one")
+    base = base.rename(columns={ID_COL: "tu_request_id"})
+    base["score_group"] = "Missing/invalid"
+    base.loc[base.score.between(0, 190), "score_group"] = "0-190"
+    base.loc[base.score.between(191, 199), "score_group"] = "191-199"
+    base.loc[base.score.ge(200), "score_group"] = "200+"
+    conflict = base.distinct_valid_scores.gt(1)
+    base.loc[conflict, "score_group"] = "Conflicting scores"
+    base.loc[conflict, "score"] = float("nan")
+    local = base.tu_timestamp.dt.tz_convert(REPORT_TIMEZONE)
+    base["tu_date"] = local.dt.strftime("%Y-%m-%d")
+    base["tu_month"] = local.dt.strftime("%Y-%m")
+    identity_ok = base.name_versions.eq(1) & base.postal_versions.eq(1)
+    base["match_eligible"] = (
+        identity_ok & base.match_name.ne("")
+        & base.match_postal.str.fullmatch(r"[A-Z][0-9][A-Z][0-9][A-Z][0-9]", na=False)
+    )
+    if REQUIRE_PHONE:
+        base["match_eligible"] &= base.phone_versions.eq(1) & base.match_phone.str.len().ge(10)
+    quality = pd.DataFrame([
+        ("CSV rows read", len(raw)),
+        ("Rows excluded: missing ID or invalid timestamp", len(rejected)),
+        ("Unique TU requests included", len(base)),
+        ("Extra export/transaction rows collapsed by request ID", len(df) - len(base)),
+        ("Requests with conflicting valid scores", int(conflict.sum())),
+        ("Requests ineligible for identity matching", int((~base.match_eligible).sum())),
+    ], columns=["Measure", "Count"])
+    return base, rejected, quality
+
+
+def resolve_pairs(base, pairs):
+    """Accept only pairs unique in both directions; preserve ambiguity in totals."""
+    pairs = pairs.drop_duplicates(["tu_request_id", "fiqm_application_number"]).copy()
+    if not pairs.empty:
+        pairs["tu_candidate_count"] = pairs.groupby("tu_request_id")["fiqm_application_number"].transform("nunique")
+        pairs["fiqm_candidate_count"] = pairs.groupby("fiqm_application_number")["tu_request_id"].transform("nunique")
+        date_ok = pairs.fiqm_date_versions.eq(1) if "fiqm_date_versions" in pairs else True
+        accepted = pairs.loc[pairs.tu_candidate_count.eq(1) & pairs.fiqm_candidate_count.eq(1) & date_ok].copy()
+    else:
+        accepted = pairs.copy()
+    result = base.copy()
+    result["match_status"] = "No candidate found"
+    result.loc[~result.match_eligible, "match_status"] = "Insufficient/conflicting identity"
+    result.loc[result.tu_request_id.isin(pairs.tu_request_id), "match_status"] = "Ambiguous"
+    result.loc[result.tu_request_id.isin(accepted.tu_request_id), "match_status"] = "Matched"
+    result = result.merge(
+        accepted[["tu_request_id", "fiqm_application_number", "fiqm_application_date"]],
+        on="tu_request_id", how="left", validate="one_to_one")
+    result["fiqm_matched"] = result.match_status.eq("Matched").astype(int)
+    result["ambiguous"] = result.match_status.eq("Ambiguous").astype(int)
+    result["unresolved"] = 1 - result.fiqm_matched - result.ambiguous
+    assert len(result) == result.tu_request_id.nunique()
+    assert result.fiqm_matched.sum() == result.fiqm_application_number.nunique()
+    return result, pairs
+
+
+def summarize(base, date_key, dates):
+    grouped = base.groupby([date_key, "score_group"]).agg(
+        tu_applications=("tu_request_id", "size"),
+        fiqm_applications=("fiqm_matched", "sum"),
+        ambiguous_applications=("ambiguous", "sum"),
+        unresolved_applications=("unresolved", "sum"),
+    )
+    index = pd.MultiIndex.from_product([dates, SCORE_GROUPS], names=[date_key, "score_group"])
+    out = grouped.reindex(index, fill_value=0).reset_index()
+    out["fiqm_pct_of_tu"] = out.fiqm_applications.div(out.tu_applications.replace(0, float("nan"))) * 100
+    assert (out.tu_applications == out.fiqm_applications + out.ambiguous_applications + out.unresolved_applications).all()
+    return out
+
+# COMMAND ----------
+files = sorted(Path(INPUT_FOLDER).glob("*.csv"))
+if not files:
+    raise FileNotFoundError(f"No CSV files in {INPUT_FOLDER}")
+frames = []
+for file in files:
+    part = pd.read_csv(file, dtype="string", encoding="utf-8-sig")
+    part.columns = part.columns.str.strip()
+    if part.columns.duplicated().any():
+        raise ValueError(f"Duplicate column names in {file.name}")
+    part["source_file"] = file.name
+    part["source_row"] = range(2, len(part) + 2)
+    frames.append(part)
+raw_tu = pd.concat(frames, ignore_index=True)
+tu_applications, rejected_tu_rows, data_quality = prepare_tu(raw_tu)
+print(f"Files read: {len(files):,}; unique requests: {len(tu_applications):,}")
+print(f"TU coverage: {tu_applications.tu_timestamp.min()} to {tu_applications.tu_timestamp.max()}")
+
+# COMMAND ----------
+from pyspark.sql import functions as F
+
+if PORTFOLIO not in ("Amazon MBNA", "All MBNA"):
+    raise ValueError("PORTFOLIO must be Amazon MBNA or All MBNA")
+if not 0 <= MATCH_MIN_DAY_LAG <= MATCH_MAX_DAY_LAG:
+    raise ValueError("Matching day lags must be non-negative and ordered")
+spark.conf.set("spark.sql.session.timeZone", REPORT_TIMEZONE)
+
+# Supply a schema so an empty eligible population still works.
+keys = tu_applications.loc[tu_applications.match_eligible,
+    ["tu_request_id", "tu_date", "match_name", "match_postal", "match_phone"]]
+selected_customers = spark.createDataFrame(
+    list(keys.itertuples(index=False, name=None)),
+    "tu_request_id string, tu_date string, match_name string, match_postal string, match_phone string")
+selected_customers.createOrReplaceTempView("tu_monitor_selected_customers")
+
+fiqm_raw = spark.table(FIQM_TABLE)
+required_fiqm = ["APPLICATION_NUMBER", "APPLICATION_DATE", "DATA_SOURCE", "TRANSIT_NUMBER",
+                 "PRIMARY_FIRST_NAME", "PRIMARY_FAMILY_NAME", "ADDRESS_POSTAL_CODE"]
+if REQUIRE_PHONE:
+    required_fiqm.append("RESIDENTIAL_PHONE_NUMBER")
+actual = {c.upper(): c for c in fiqm_raw.columns}
+missing = sorted(set(required_fiqm) - set(actual))
+if missing:
+    raise ValueError(f"FIQM schema missing columns: {missing}")
+fiqm = fiqm_raw.select([F.col(actual[c]).alias(c) for c in required_fiqm])
+# Portfolio rule preserved from the user's screenshot.
+mbna = ((F.col("DATA_SOURCE") == "MBNA") |
+        F.upper(F.substring("APPLICATION_NUMBER", 1, 1)).between("A", "F"))
+fiqm = fiqm.filter(mbna)
+if PORTFOLIO == "Amazon MBNA":
+    fiqm = fiqm.filter(F.col("TRANSIT_NUMBER") == AMAZON_TRANSIT)
+start_date = (pd.Timestamp(tu_applications.tu_date.min()) + pd.Timedelta(days=MATCH_MIN_DAY_LAG)).strftime("%Y-%m-%d")
+end_date = (pd.Timestamp(tu_applications.tu_date.max()) + pd.Timedelta(days=MATCH_MAX_DAY_LAG)).strftime("%Y-%m-%d")
+fiqm = fiqm.filter(F.col("APPLICATION_DATE").between(start_date, end_date))
+fiqm = fiqm.withColumn("match_name", F.regexp_replace(F.lower(F.concat(
+    F.coalesce(F.col("PRIMARY_FIRST_NAME"), F.lit("")),
+    F.coalesce(F.col("PRIMARY_FAMILY_NAME"), F.lit("")))), "[^a-z0-9]", ""))
+fiqm = fiqm.withColumn("match_postal", F.regexp_replace(
+    F.upper(F.coalesce(F.col("ADDRESS_POSTAL_CODE"), F.lit(""))), r"\s+", ""))
+if REQUIRE_PHONE:
+    fiqm = fiqm.withColumn("match_phone", F.regexp_replace(
+        F.coalesce(F.col("RESIDENTIAL_PHONE_NUMBER"), F.lit("")), "[^0-9]", ""))
+fiqm.createOrReplaceTempView("tu_monitor_fiqm_scoped")
+phone_clause = "AND f.match_phone = t.match_phone" if REQUIRE_PHONE else ""
+# Group duplicate FIQM versions at candidate-pair grain, without choosing an
+# arbitrary application version. Conflicting dates on a pair remain ambiguous.
+candidate_pairs = spark.sql(f"""
+    SELECT t.tu_request_id,
+           f.APPLICATION_NUMBER AS fiqm_application_number,
+           MIN(f.APPLICATION_DATE) AS fiqm_application_date,
+           COUNT(DISTINCT f.APPLICATION_DATE) AS fiqm_date_versions
+    FROM tu_monitor_selected_customers t
+    JOIN tu_monitor_fiqm_scoped f
+      ON f.match_name = t.match_name AND f.match_postal = t.match_postal
+     AND DATEDIFF(f.APPLICATION_DATE, CAST(t.tu_date AS DATE))
+         BETWEEN {MATCH_MIN_DAY_LAG} AND {MATCH_MAX_DAY_LAG}
+     {phone_clause}
+    WHERE f.APPLICATION_NUMBER != ''
+    GROUP BY t.tu_request_id, f.APPLICATION_NUMBER
+""").toPandas()
+monitor_base, candidate_pairs = resolve_pairs(tu_applications, candidate_pairs)
+
+# COMMAND ----------
+now = pd.Timestamp.now(tz=REPORT_TIMEZONE)
+fix_timestamp = pd.Timestamp(FIX_EFFECTIVE, tz=REPORT_TIMEZONE)
+months = pd.period_range(monitor_base.tu_month.min(), now.strftime("%Y-%m"), freq="M").astype(str).tolist()[::-1]
+days = pd.date_range(DAILY_START, now.strftime("%Y-%m-%d"), freq="D").strftime("%Y-%m-%d").tolist()[::-1]
+monthly_summary = summarize(monitor_base, "tu_month", months)
+daily_summary = summarize(monitor_base, "tu_date", days)
+month_coverage = monitor_base.groupby("tu_month").tu_date.agg(["min", "max"]).to_dict("index")
+monthly_summary["observed_source_dates"] = monthly_summary.tu_month.map(
+    lambda m: f"{month_coverage[m]['min']} to {month_coverage[m]['max']}" if m in month_coverage else "No source rows")
+source_days = set(monitor_base.tu_date)
+daily_summary["source_status"] = daily_summary.tu_date.map(
+    lambda d: "Rows observed" if d in source_days else "No source rows: coverage unverified")
+daily_summary["fix_phase"] = daily_summary.tu_date.map(
+    lambda d: "Before fix" if d < fix_timestamp.strftime("%Y-%m-%d")
+    else ("Deployment day" if d == fix_timestamp.strftime("%Y-%m-%d") else "After fix"))
+# Classify fix exposure using the TU transaction timestamp. FIQM has date only.
+post_fix = monitor_base.tu_timestamp.ge(fix_timestamp.tz_convert("UTC"))
+potential_exceptions = monitor_base.loc[
+    post_fix & monitor_base.score_group.eq("200+") & monitor_base.fiqm_matched.eq(1),
+    ["tu_request_id", "tu_timestamp", "score", "fiqm_application_number", "fiqm_application_date", "source_file"]
+].sort_values("tu_timestamp", ascending=False)
+ambiguous_high_scores = monitor_base.loc[
+    post_fix & monitor_base.score_group.eq("200+") & monitor_base.ambiguous.eq(1)]
+match_quality = monitor_base.groupby("match_status").size().reset_index(name="Applications")
+data_quality = pd.concat([data_quality, pd.DataFrame([
+    ("Post-fix 200+ uniquely matched requests", len(potential_exceptions)),
+    ("Post-fix 200+ ambiguous requests requiring review", len(ambiguous_high_scores)),
+], columns=["Measure", "Count"])], ignore_index=True)
+
+# COMMAND ----------
+def html_table(frame):
+    if frame.empty:
+        return '<p class="empty">No records.</p>'
+    headers = "".join(f"<th>{escape(str(c).replace('_', ' ').title())}</th>" for c in frame.columns)
+    rows = []
+    for row in frame.itertuples(index=False, name=None):
+        cells = []
+        for col, value in zip(frame.columns, row):
+            numeric = pd.api.types.is_numeric_dtype(frame[col])
+            if pd.isna(value):
+                label = "—"
+            elif numeric:
+                label = f"{value:,.1f}%" if col.endswith("pct_of_tu") else f"{value:,.0f}"
+            else:
+                label = str(value)
+            cells.append(f'<td class="{"num" if numeric else "label"}">{escape(label)}</td>')
+        rows.append("<tr>" + "".join(cells) + "</tr>")
+    return '<div class="table-wrap"><table><thead><tr>' + headers + '</tr></thead><tbody>' + "".join(rows) + "</tbody></table></div>"
+
+
+status = ("Monitoring cutoff has not been reached yet" if now < fix_timestamp else
+          "Potential exceptions found" if len(potential_exceptions) else
+          "Review ambiguous high scores" if len(ambiguous_high_scores) else
+          "No uniquely matched 200+ exceptions observed in loaded data")
+report_html = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{{font:13px Arial,Helvetica,sans-serif;color:#243221;margin:24px}}
+h1{{color:#375623}} h2,th{{background:#548235;color:white;padding:9px}}
+h2{{font-size:17px}} table{{border-collapse:collapse;font-size:12px;width:100%}}
+td,th{{border:1px solid #D9E2D0;padding:7px}} th{{text-align:left}}
+tr:nth-child(even){{background:#F2F6EF}} .num{{text-align:right}}
+.table-wrap{{overflow-x:auto}} .banner{{background:#E2EFDA;padding:12px;font-weight:bold}}
+.empty{{color:#65705f}}
+</style></head><body>
+<h1>TransUnion / FIQM Score Monitoring — {escape(PORTFOLIO)}</h1>
+<p>Refreshed {escape(now.strftime('%Y-%m-%d %H:%M %Z'))}. Loaded {len(files):,} CSV files.
+Observed TU transactions: {escape(str(tu_applications.tu_timestamp.min()))} to
+{escape(str(tu_applications.tu_timestamp.max()))}.</p>
+<p>Daily monitoring begins {DAILY_START}. Exception monitoring cutoff: {escape(str(fix_timestamp))}.
+The actual deployment time is unknown; the cutoff is midnight December 8 as requested.</p>
+<p class="banner">{escape(status)}</p>
+<h2>1. Monthly application distribution</h2>
+<p>TU requests and their uniquely matched FIQM applications by TU month and TU score.
+The current month is month to date; the first source month may be partial.</p>
+{html_table(monthly_summary)}
+<h2>2. Daily application distribution from December 7</h2>
+<p>Each request appears on its first observed TU transaction date in {escape(REPORT_TIMEZONE)}.
+FIQM percentage is uniquely matched requests divided by TU requests within each score group.</p>
+{html_table(daily_summary)}
+<h2>3. Potential post-fix 200+ exceptions</h2>
+<p>Expected uniquely matched volume is zero after the confirmed fix time.
+These are identity-based candidate exceptions for review; FIQM arrival time is unavailable.
+{len(ambiguous_high_scores):,} additional high-score requests have ambiguous matches.</p>
+{html_table(potential_exceptions.head(200))}
+<p>Showing at most 200 detail rows; potential_exceptions contains the full list.</p>
+<h2>4. Data quality and match coverage</h2>
+{html_table(data_quality)}{html_table(match_quality)}
+<h2>5. Interpretation</h2>
+<ul><li>FIQM counts are the subset linked to the loaded TU population, using TU scores;
+they are not all FIQM applications and do not imply credit approval.</li>
+<li>Matching uses normalized name and postal code{' plus phone' if REQUIRE_PHONE else ''},
+with FIQM application date {MATCH_MIN_DAY_LAG} to {MATCH_MAX_DAY_LAG} days after TU date.
+Only mutually unique candidate pairs count as matched. A shared application identifier would be stronger.</li>
+<li>Requests with multiple valid scores are shown separately. One request is counted once across all exports.
+The earliest observed TU transaction sets its cohort. This makes score groups additive.</li>
+<li>No candidate found does not prove an application was blocked: matching, incomplete CSV coverage,
+and FIQM ingestion delays can affect results. Recent cohorts remain provisional; rerun after refresh.</li>
+<li>No source rows is a coverage gap until export completeness is verified; displayed zero counts
+alone do not establish successful blocking. Source dates show observed activity, not certified coverage.</li>
+<li>The fix is assessed by TU transaction time. APPLICATION_DATE cannot establish exact FIQM receipt time.
+The report timezone and deployment time must agree with the production rule.</li></ul>
+</body></html>"""
+email_report_html = report_html
+displayHTML(report_html)
+
+# COMMAND ----------
+# Optional investigation (contains customer identifiers; handle in your normal environment):
+# display(potential_exceptions)
+# display(candidate_pairs)
+# display(rejected_tu_rows)
+# display(monitor_base)
+# No messages are sent and no permanent tables are written by this notebook.
