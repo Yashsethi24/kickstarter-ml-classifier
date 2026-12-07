@@ -274,6 +274,15 @@ potential_exceptions = monitor_base.loc[
     post_fix & monitor_base.score_group.eq("200+") & monitor_base.fiqm_matched.eq(1),
     ["tu_request_id", "tu_timestamp", "score", "fiqm_application_number", "fiqm_application_date", "source_file"]
 ].sort_values("tu_timestamp", ascending=False)
+alert_count = potential_exceptions.fiqm_application_number.nunique()
+base_subject = f"{PORTFOLIO} — TransUnion / FIQM Score Monitoring — {now.strftime('%d %b %Y')}"
+report_subject = (
+    f"🔴 ALERT: {alert_count:,} FIQM application(s) with TU score >=200 since Dec 8 | {base_subject}"
+    if alert_count > 0 else base_subject
+)
+# Use `subject` in the existing notification call; this notebook does not send it.
+subject = report_subject
+subject_color = "#C00000" if alert_count > 0 else "#375623"
 ambiguous_high_scores = monitor_base.loc[
     post_fix & monitor_base.score_group.eq("200+") & monitor_base.ambiguous.eq(1)]
 match_quality = monitor_base.groupby("match_status").size().reset_index(name="Applications")
@@ -312,10 +321,32 @@ tr:nth-child(even){{background:#F2F6EF}} .num{{text-align:right}}
 .table-wrap{{overflow-x:auto}} .banner{{background:#E2EFDA;padding:12px;font-weight:bold}}
 .empty{{color:#65705f}}
 </style></head><body>
+<h1 style="color:{subject_color}">{escape(report_subject)}</h1>
 <h2>Daily application distribution</h2>
 {html_table(daily_summary)}
 <h2>Monthly application distribution</h2>
 {html_table(monthly_summary)}
+<h2>Notes</h2>
+<ul>
+<li>Daily monitoring starts {DAILY_START}. The alert checks all loaded history from
+{escape(str(fix_timestamp))}, including the cutoff itself. The actual deployment time is unknown.</li>
+<li>Score groups are 0–190, 191–199 and 200+. Missing/invalid and conflicting scores
+are excluded from the displayed counts.</li>
+<li>Each TU request is counted once across all loaded exports. Its first observed
+transaction date sets its daily and monthly cohort in {escape(REPORT_TIMEZONE)}.
+The first month may be partial; the current month is month to date.</li>
+<li>FIQM counts are the uniquely matched subset of loaded TU requests, using TU scores.
+Presence in FIQM does not imply credit approval.</li>
+<li>Matching uses normalized name and postal code{' plus phone' if REQUIRE_PHONE else ''},
+with FIQM application date {MATCH_MIN_DAY_LAG} to {MATCH_MAX_DAY_LAG} days after TU date.
+Only pairs unique in both directions count as matched. Ambiguous matches are excluded from FIQM counts.</li>
+<li>A red alert in the subject means at least one uniquely matched FIQM application
+has a TU score of 200+ and a TU transaction timestamp on or after the monitoring cutoff.
+FIQM APPLICATION_DATE contains no receipt time, so the alert uses TU transaction time.</li>
+<li>No match does not prove blocking: incomplete exports, identity matching and FIQM ingestion
+delays can affect results. Recent days remain provisional. Zero observed counts require complete
+source coverage before interpreting the fix. Rerun after adding exports and refreshing FIQM.</li>
+</ul>
 </body></html>"""
 email_report_html = report_html
 displayHTML(report_html)
