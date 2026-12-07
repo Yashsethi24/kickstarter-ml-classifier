@@ -1,14 +1,13 @@
+# Last 5 completed calendar days, ending yesterday
 yesterday = (
     pd.Timestamp.now(tz="America/New_York").normalize()
     - pd.Timedelta(days=1)
 )
 
 days = (
-    pd.date_range(
-        start=DAILY_START,
-        end=yesterday.date(),
-        freq="D"
-    )
+    pd.date_range(end=yesterday.date(), periods=5, freq="D")
     .strftime("%Y-%m-%d")
     .tolist()[::-1]
 )
+
+daily_summary = summarize(monitor_base, "tu_date", days)
