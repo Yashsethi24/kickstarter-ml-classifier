@@ -1,14 +1,14 @@
-if alert_count > 0:
-    report_subject = (
-        f"🔴 ALERT: {alert_count:,} FIQM application(s) "
-        f"with TU score >=200 since Dec 7 | {base_subject}"
-    )
-    subject_color = "#C00000"
-else:
-    report_subject = (
-        f"🟢 GREEN: No FIQM applications "
-        f"with TU score >=200 since Dec 7 | {base_subject}"
-    )
-    subject_color = "#375623"
+yesterday = (
+    pd.Timestamp.now(tz="America/New_York").normalize()
+    - pd.Timedelta(days=1)
+)
 
-subject = report_subject
+days = (
+    pd.date_range(
+        start=DAILY_START,
+        end=yesterday.date(),
+        freq="D"
+    )
+    .strftime("%Y-%m-%d")
+    .tolist()[::-1]
+)
