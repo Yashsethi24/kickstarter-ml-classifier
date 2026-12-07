@@ -1,118 +1,36 @@
-import pandas as pd
+from html import escape
 
-df = matched_applications.copy()
+ALERT_START = pd.Timestamp("2026-12-07")
 
-DATE_COL = "APPLICATION_DATE"
-ID_COL = "APPLICATION_NUMBER"
-SCORE_GROUPS = ["0-190", "191-199", "200+"]
+decline_count = df.loc[
+    df[DATE_COL].ge(ALERT_START)
+    & df["score_group"].eq("200+"),
+    ID_COL
+].nunique()
 
-df[DATE_COL] = pd.to_datetime(df[DATE_COL], errors="coerce")
-df = df[
-    df[DATE_COL].notna()
-    & df[ID_COL].notna()
-    & df[ID_COL].ne("")
-    & df["score_group"].isin(SCORE_GROUPS)
-].copy()
-
-# Daily view — December 7 onward
-daily_summary = (
-    df[df[DATE_COL] >= pd.Timestamp("2026-12-07")]
-    .assign(Date=lambda x: x[DATE_COL].dt.normalize())
-    .groupby(["Date", "score_group"], observed=True)[ID_COL]
-    .nunique()
-    .reset_index(name="FIQM Applications")
-    .sort_values(["Date", "score_group"], ascending=[False, True])
-    .rename(columns={"score_group": "Score Group"})
-)
-
-daily_summary["Date"] = daily_summary["Date"].dt.strftime("%Y-%m-%d")
-
-# Monthly view — all months available in the dataframe
-monthly_summary = (
-    df.assign(Month=df[DATE_COL].dt.to_period("M").dt.to_timestamp())
-    .groupby(["Month", "score_group"], observed=True)[ID_COL]
-    .nunique()
-    .reset_index(name="FIQM Applications")
-    .sort_values(["Month", "score_group"], ascending=[False, True])
-    .rename(columns={"score_group": "Score Group"})
-)
-
-monthly_summary["Month"] = monthly_summary["Month"].dt.strftime("%b %Y")
-
-
-def report_table(frame):
-    if frame.empty:
-        return "<p>No records.</p>"
-
-    return frame.to_html(
-        index=False,
-        escape=True,
-        border=0,
-        classes="report-table",
-        formatters={"FIQM Applications": lambda x: f"{x:,.0f}"}
+if decline_count > 0:
+    subject = (
+        f"🔴 ALERT: {decline_count:,} declined application(s) "
+        "with score 200+ found in FIQM since December 7"
     )
+    alert_color = "#C00000"
+    alert_background = "#FCE4D6"
+else:
+    subject = (
+        "🟢 GREEN: No declined applications with score 200+ "
+        "found in FIQM since December 7"
+    )
+    alert_color = "#375623"
+    alert_background = "#E2EFDA"
 
-
-report_html = f"""
-<html>
-<head>
-<style>
-    body {{
-        font-family: Arial, Helvetica, sans-serif;
-        font-size: 13px;
-        color: #243221;
-    }}
-    h2 {{
-        color: #375623;
-        margin-top: 24px;
-    }}
-    .report-table {{
-        border-collapse: collapse;
-        font-size: 12px;
-        width: 100%;
-    }}
-    .report-table th {{
-        background-color: #548235;
-        color: white;
-        text-align: left;
-        padding: 9px;
-    }}
-    .report-table td {{
-        border: 1px solid #D9E2D0;
-        padding: 8px;
-    }}
-    .report-table tbody tr:nth-child(even) {{
-        background-color: #F2F6EF;
-    }}
-    .report-table td:last-child,
-    .report-table th:last-child {{
-        text-align: right;
-    }}
-</style>
-</head>
-<body>
-
-<h2>Daily Application Distribution</h2>
-{report_table(daily_summary)}
-
-<h2>Monthly Application Distribution</h2>
-{report_table(monthly_summary)}
-
-<h2>Notes</h2>
-<ul>
-    <li>Counts represent distinct FIQM application numbers within each period
-        and score group.</li>
-    <li>Daily reporting starts December 7, 2026.
-        Monthly reporting includes all available months.</li>
-    <li>Dates use APPLICATION_DATE. Score groups use the existing score_group column.</li>
-    <li>Only 0–190, 191–199 and 200+ are included.</li>
-    <li>An application appearing in multiple score groups is counted in each
-        applicable group.</li>
-</ul>
-
-</body>
-</html>
+alert_html = f"""
+<div style="
+    color: {alert_color};
+    background-color: {alert_background};
+    padding: 12px;
+    font-weight: bold;
+    margin-bottom: 16px;
+">
+    {escape(subject)}
+</div>
 """
-
-email_report_html = report_html
-displayHTML(report_html)
