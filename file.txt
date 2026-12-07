@@ -48,6 +48,24 @@ def normalize_phone(series):
     return series.fillna("").str.replace(r"[^0-9]", "", regex=True)
 
 
+def parse_tu_timestamps(series):
+    """Parse UTC timestamps on pandas 1.x and 2.x, including mixed ISO formats."""
+    text = series.astype("string").str.strip()
+    # Do not use format='mixed': pandas < 2 treats it as a literal format
+    # and silently returns NaT when errors='coerce'.
+    parsed = pd.to_datetime(text, utc=True, errors="coerce")
+    retry = parsed.isna() & text.notna() & text.ne("")
+    if retry.any():
+        # Newer pandas can infer one format for the entire series. Retry only
+        # failed distinct values individually to support variable ISO precision.
+        recovered = {
+            value: pd.to_datetime(value, utc=True, errors="coerce")
+            for value in text.loc[retry].unique()
+        }
+        parsed.loc[retry] = pd.to_datetime(text.loc[retry].map(recovered), utc=True)
+    return parsed
+
+
 def prepare_tu(raw):
     """Return one row per request, plus excluded rows and source quality counts."""
     required = [ID_COL, TIMESTAMP_COL, SCORE_COL, FIRST_COL, LAST_COL, POSTAL_COL]
@@ -58,7 +76,7 @@ def prepare_tu(raw):
         raise ValueError(f"CSV columns missing: {missing}")
     df = raw.copy()
     df[ID_COL] = df[ID_COL].astype("string").str.strip()
-    df["tu_timestamp"] = pd.to_datetime(df[TIMESTAMP_COL], utc=True, errors="coerce", format="mixed")
+    df["tu_timestamp"] = parse_tu_timestamps(df[TIMESTAMP_COL])
     invalid_id = df[ID_COL].isna() | df[ID_COL].eq("")
     invalid_date = df["tu_timestamp"].isna()
     rejected = df.loc[invalid_id | invalid_date].copy()
@@ -67,7 +85,13 @@ def prepare_tu(raw):
     rejected.loc[invalid_date, "rejection_reason"] += "Invalid timestamp; "
     df = df.loc[~(invalid_id | invalid_date)].copy()
     if df.empty:
-        raise ValueError("No rows with both a valid request ID and timestamp.")
+        timestamp_examples = raw[TIMESTAMP_COL].dropna().astype(str).drop_duplicates().head(3).tolist()
+        raise ValueError(
+            f"No rows with both a valid request ID and timestamp. pandas={pd.__version__}; "
+            f"input rows={len(raw):,}; missing IDs={int(invalid_id.sum()):,}; "
+            f"invalid timestamps={int(invalid_date.sum()):,}. "
+            f"Timestamp examples: {timestamp_examples!r}"
+        )
     df["score"] = pd.to_numeric(df[SCORE_COL], errors="coerce")
     df["score"] = df["score"].where(
         df["score"].ge(0) & df["score"].mod(1).eq(0) & df["score"].lt(float("inf")))
@@ -154,9 +178,8 @@ def summarize(base, date_key, dates):
     )
     index = pd.MultiIndex.from_product([dates, SCORE_GROUPS], names=[date_key, "score_group"])
     out = grouped.reindex(index, fill_value=0).reset_index()
-    out["fiqm_pct_of_tu"] = out.fiqm_applications.div(out.tu_applications.replace(0, float("nan"))) * 100
     assert (out.tu_applications == out.fiqm_applications + out.ambiguous_applications + out.unresolved_applications).all()
-    return out
+    return out[[date_key, "score_group", "tu_applications", "fiqm_applications"]]
 
 # COMMAND ----------
 files = sorted(Path(INPUT_FOLDER).glob("*.csv"))
@@ -247,15 +270,6 @@ months = pd.period_range(monitor_base.tu_month.min(), now.strftime("%Y-%m"), fre
 days = pd.date_range(DAILY_START, now.strftime("%Y-%m-%d"), freq="D").strftime("%Y-%m-%d").tolist()[::-1]
 monthly_summary = summarize(monitor_base, "tu_month", months)
 daily_summary = summarize(monitor_base, "tu_date", days)
-month_coverage = monitor_base.groupby("tu_month").tu_date.agg(["min", "max"]).to_dict("index")
-monthly_summary["observed_source_dates"] = monthly_summary.tu_month.map(
-    lambda m: f"{month_coverage[m]['min']} to {month_coverage[m]['max']}" if m in month_coverage else "No source rows")
-source_days = set(monitor_base.tu_date)
-daily_summary["source_status"] = daily_summary.tu_date.map(
-    lambda d: "Rows observed" if d in source_days else "No source rows: coverage unverified")
-daily_summary["fix_phase"] = daily_summary.tu_date.map(
-    lambda d: "Before fix" if d < fix_timestamp.strftime("%Y-%m-%d")
-    else ("Deployment day" if d == fix_timestamp.strftime("%Y-%m-%d") else "After fix"))
 # Classify fix exposure using the TU transaction timestamp. FIQM has date only.
 post_fix = monitor_base.tu_timestamp.ge(fix_timestamp.tz_convert("UTC"))
 potential_exceptions = monitor_base.loc[
@@ -316,8 +330,7 @@ The actual deployment time is unknown; the cutoff is midnight December 8 as requ
 The current month is month to date; the first source month may be partial.</p>
 {html_table(monthly_summary)}
 <h2>2. Daily application distribution from December 7</h2>
-<p>Each request appears on its first observed TU transaction date in {escape(REPORT_TIMEZONE)}.
-FIQM percentage is uniquely matched requests divided by TU requests within each score group.</p>
+<p>Each request appears on its first observed TU transaction date in {escape(REPORT_TIMEZONE)}.</p>
 {html_table(daily_summary)}
 <h2>3. Potential post-fix 200+ exceptions</h2>
 <p>Expected uniquely matched volume is zero after the confirmed fix time.
@@ -337,8 +350,7 @@ Only mutually unique candidate pairs count as matched. A shared application iden
 The earliest observed TU transaction sets its cohort. This makes score groups additive.</li>
 <li>No candidate found does not prove an application was blocked: matching, incomplete CSV coverage,
 and FIQM ingestion delays can affect results. Recent cohorts remain provisional; rerun after refresh.</li>
-<li>No source rows is a coverage gap until export completeness is verified; displayed zero counts
-alone do not establish successful blocking. Source dates show observed activity, not certified coverage.</li>
+<li>Displayed zero counts alone do not establish successful blocking; export completeness must be verified.</li>
 <li>The fix is assessed by TU transaction time. APPLICATION_DATE cannot establish exact FIQM receipt time.
 The report timezone and deployment time must agree with the production rule.</li></ul>
 </body></html>"""
