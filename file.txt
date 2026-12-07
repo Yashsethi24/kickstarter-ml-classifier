@@ -32,7 +32,7 @@ FIRST_COL = "Customer Std Address First Name"
 LAST_COL = "Customer Std Address Last Name"
 POSTAL_COL = "Customer Std Address Postal Code"
 PHONE_COL = "Customer Phone Number"
-SCORE_GROUPS = ["0-190", "191-199", "200+", "Missing/invalid", "Conflicting scores"]
+SCORE_GROUPS = ["0-190", "191-199", "200+"]
 
 # COMMAND ----------
 def normalized_name(first, last):
@@ -196,8 +196,6 @@ for file in files:
     frames.append(part)
 raw_tu = pd.concat(frames, ignore_index=True)
 tu_applications, rejected_tu_rows, data_quality = prepare_tu(raw_tu)
-print(f"Files read: {len(files):,}; unique requests: {len(tu_applications):,}")
-print(f"TU coverage: {tu_applications.tu_timestamp.min()} to {tu_applications.tu_timestamp.max()}")
 
 # COMMAND ----------
 from pyspark.sql import functions as F
@@ -305,10 +303,6 @@ def html_table(frame):
     return '<div class="table-wrap"><table><thead><tr>' + headers + '</tr></thead><tbody>' + "".join(rows) + "</tbody></table></div>"
 
 
-status = ("Monitoring cutoff has not been reached yet" if now < fix_timestamp else
-          "Potential exceptions found" if len(potential_exceptions) else
-          "Review ambiguous high scores" if len(ambiguous_high_scores) else
-          "No uniquely matched 200+ exceptions observed in loaded data")
 report_html = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
 body{{font:13px Arial,Helvetica,sans-serif;color:#243221;margin:24px}}
 h1{{color:#375623}} h2,th{{background:#548235;color:white;padding:9px}}
@@ -318,41 +312,10 @@ tr:nth-child(even){{background:#F2F6EF}} .num{{text-align:right}}
 .table-wrap{{overflow-x:auto}} .banner{{background:#E2EFDA;padding:12px;font-weight:bold}}
 .empty{{color:#65705f}}
 </style></head><body>
-<h1>TransUnion / FIQM Score Monitoring — {escape(PORTFOLIO)}</h1>
-<p>Refreshed {escape(now.strftime('%Y-%m-%d %H:%M %Z'))}. Loaded {len(files):,} CSV files.
-Observed TU transactions: {escape(str(tu_applications.tu_timestamp.min()))} to
-{escape(str(tu_applications.tu_timestamp.max()))}.</p>
-<p>Daily monitoring begins {DAILY_START}. Exception monitoring cutoff: {escape(str(fix_timestamp))}.
-The actual deployment time is unknown; the cutoff is midnight December 8 as requested.</p>
-<p class="banner">{escape(status)}</p>
-<h2>1. Monthly application distribution</h2>
-<p>TU requests and their uniquely matched FIQM applications by TU month and TU score.
-The current month is month to date; the first source month may be partial.</p>
-{html_table(monthly_summary)}
-<h2>2. Daily application distribution from December 7</h2>
-<p>Each request appears on its first observed TU transaction date in {escape(REPORT_TIMEZONE)}.</p>
+<h2>Daily application distribution</h2>
 {html_table(daily_summary)}
-<h2>3. Potential post-fix 200+ exceptions</h2>
-<p>Expected uniquely matched volume is zero after the confirmed fix time.
-These are identity-based candidate exceptions for review; FIQM arrival time is unavailable.
-{len(ambiguous_high_scores):,} additional high-score requests have ambiguous matches.</p>
-{html_table(potential_exceptions.head(200))}
-<p>Showing at most 200 detail rows; potential_exceptions contains the full list.</p>
-<h2>4. Data quality and match coverage</h2>
-{html_table(data_quality)}{html_table(match_quality)}
-<h2>5. Interpretation</h2>
-<ul><li>FIQM counts are the subset linked to the loaded TU population, using TU scores;
-they are not all FIQM applications and do not imply credit approval.</li>
-<li>Matching uses normalized name and postal code{' plus phone' if REQUIRE_PHONE else ''},
-with FIQM application date {MATCH_MIN_DAY_LAG} to {MATCH_MAX_DAY_LAG} days after TU date.
-Only mutually unique candidate pairs count as matched. A shared application identifier would be stronger.</li>
-<li>Requests with multiple valid scores are shown separately. One request is counted once across all exports.
-The earliest observed TU transaction sets its cohort. This makes score groups additive.</li>
-<li>No candidate found does not prove an application was blocked: matching, incomplete CSV coverage,
-and FIQM ingestion delays can affect results. Recent cohorts remain provisional; rerun after refresh.</li>
-<li>Displayed zero counts alone do not establish successful blocking; export completeness must be verified.</li>
-<li>The fix is assessed by TU transaction time. APPLICATION_DATE cannot establish exact FIQM receipt time.
-The report timezone and deployment time must agree with the production rule.</li></ul>
+<h2>Monthly application distribution</h2>
+{html_table(monthly_summary)}
 </body></html>"""
 email_report_html = report_html
 displayHTML(report_html)
