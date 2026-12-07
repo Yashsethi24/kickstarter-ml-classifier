@@ -1,36 +1,14 @@
-from html import escape
-
-ALERT_START = pd.Timestamp("2026-12-07")
-
-decline_count = df.loc[
-    df[DATE_COL].ge(ALERT_START)
-    & df["score_group"].eq("200+"),
-    ID_COL
-].nunique()
-
-if decline_count > 0:
-    subject = (
-        f"🔴 ALERT: {decline_count:,} declined application(s) "
-        "with score 200+ found in FIQM since December 7"
+if alert_count > 0:
+    report_subject = (
+        f"🔴 ALERT: {alert_count:,} FIQM application(s) "
+        f"with TU score >=200 since Dec 7 | {base_subject}"
     )
-    alert_color = "#C00000"
-    alert_background = "#FCE4D6"
+    subject_color = "#C00000"
 else:
-    subject = (
-        "🟢 GREEN: No declined applications with score 200+ "
-        "found in FIQM since December 7"
+    report_subject = (
+        f"🟢 GREEN: No FIQM applications "
+        f"with TU score >=200 since Dec 7 | {base_subject}"
     )
-    alert_color = "#375623"
-    alert_background = "#E2EFDA"
+    subject_color = "#375623"
 
-alert_html = f"""
-<div style="
-    color: {alert_color};
-    background-color: {alert_background};
-    padding: 12px;
-    font-weight: bold;
-    margin-bottom: 16px;
-">
-    {escape(subject)}
-</div>
-"""
+subject = report_subject
