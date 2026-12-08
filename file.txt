@@ -1,39 +1,26 @@
-declined_claims_summary = (
-    spark.table("filtered_claims")
-    .filter(F.col("CLM_YM").cast("int").isin(REPORT_MONTHS))
-    .groupBy("CLM_YM")
-    .agg(
-        F.countDistinct("ARRANGEMENTNO").alias("num_apps"),
-        F.sum(
-            F.col("CHARGES").cast("decimal(20, 2)")
-        ).alias("total_charges")
-    )
+columns = ["Application_Numbrt", "Confirmed_fraud", "Suspected_fraud"]
+
+all_frauds = pd.concat(
+    [
+        mbna_frauds.rename(columns={
+            "Application_Number": "Application_Numbrt",
+            "CONF_APP_FRAUD": "Confirmed_fraud",
+            "SUSPECTED_FRAUD": "Suspected_fraud",
+        })[columns],
+
+        tdct_frauds.rename(columns={
+            "FIQM_ID": "Application_Numbrt",
+            "CONFIRMED_FRAUD": "Confirmed_fraud",
+            "Suspected_Fraud": "Suspected_fraud",
+        })[columns],
+
+        tdct_br_frauds.rename(columns={
+            "APPLICATION_NUMBER": "Application_Numbrt",
+            "Final_App_Fraud_Tagged": "Confirmed_fraud",
+            "Final_App_Fraud_Suspected_Tagged": "Suspected_fraud",
+        })[columns],
+    ],
+    ignore_index=True,
 )
 
-declined_labels = {
-    "CLM_YM": "Claim Month",
-    "num_apps": "Declined Applications",
-    "total_charges": "Claim Losses"
-}
-
-declined_pd = prepare_report_data(
-    declined_claims_summary,
-    declined_labels
-)
-
-declined_table_html = render_table(
-    declined_pd,
-    declined_labels
-)
-
-
-sections.insert(
-    2,
-    report_section(
-        "Claim Losses of Declined Applications",
-        "Monthly application counts and claim charges for declined applications.",
-        declined_table_html,
-        "Applications are counted using distinct ARRANGEMENTNO. "
-        "Claim losses represent the sum of CHARGES."
-    )
-)
+display(all_frauds)
