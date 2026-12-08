@@ -1,24 +1,39 @@
-# Sum Total Charges within each claim month.
-for pdf in [distribution_pd, timing_pd, merchants_pd]:
-    pdf["monthly_total_charges"] = (
-        pdf.groupby("CLM_YM")["total_charges"]
-        .transform("sum")
+declined_claims_summary = (
+    spark.table("filtered_claims")
+    .filter(F.col("CLM_YM").cast("int").isin(REPORT_MONTHS))
+    .groupBy("CLM_YM")
+    .agg(
+        F.countDistinct("ARRANGEMENTNO").alias("num_apps"),
+        F.sum(
+            F.col("CHARGES").cast("decimal(20, 2)")
+        ).alias("total_charges")
     )
-
-# Add as the rightmost report column.
-distribution_labels["monthly_total_charges"] = "Monthly Total Charges"
-timing_labels["monthly_total_charges"] = "Monthly Total Charges"
-merchant_labels["monthly_total_charges"] = "Monthly Total Charges"
-
-
-distribution_table_html = render_table(
-    distribution_pd, distribution_labels
 )
 
-before_after_table_html = render_table(
-    timing_pd, timing_labels
+declined_labels = {
+    "CLM_YM": "Claim Month",
+    "num_apps": "Declined Applications",
+    "total_charges": "Claim Losses"
+}
+
+declined_pd = prepare_report_data(
+    declined_claims_summary,
+    declined_labels
 )
 
-merchant_table_html = render_table(
-    merchants_pd, merchant_labels
+declined_table_html = render_table(
+    declined_pd,
+    declined_labels
+)
+
+
+sections.insert(
+    2,
+    report_section(
+        "Claim Losses of Declined Applications",
+        "Monthly application counts and claim charges for declined applications.",
+        declined_table_html,
+        "Applications are counted using distinct ARRANGEMENTNO. "
+        "Claim losses represent the sum of CHARGES."
+    )
 )
