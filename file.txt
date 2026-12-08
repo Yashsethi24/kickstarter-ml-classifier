@@ -1,10 +1,4 @@
-column_titles = {
-    "tu_date": "Date",
-    "tu_month": "Month",
-    "score_group": "Score Range",
-    "tu_applications": "TransUnion Applications",
-    "fiqm_applications": "FIQM Applications",
-}
-
-daily_summary = daily_summary.rename(columns=column_titles)
-monthly_summary = monthly_summary.rename(columns=column_titles)
+headers = "".join(
+    f"<th>{escape(str(c).replace('_', ' '))}</th>"
+    for c in frame.columns
+)
