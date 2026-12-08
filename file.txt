@@ -1,4 +1,55 @@
+def wide_summary(summary, period_col, period_title):
+    groups = ["0-190", "191-199", "200+"]
+    measures = ["tu_applications", "fiqm_applications"]
+
+    view = summary.pivot_table(
+        index=period_col,
+        columns="score_group",
+        values=measures,
+        aggfunc="sum",
+        fill_value=0,
+        observed=True
+    )
+
+    # TU columns first, followed by FIQM columns
+    column_order = pd.MultiIndex.from_product([measures, groups])
+    view = view.reindex(columns=column_order, fill_value=0).astype(int)
+
+    view.columns = [
+        f"{'TU' if measure == 'tu_applications' else 'FIQM'} {group}"
+        for measure, group in column_order
+    ]
+
+    return (
+        view.sort_index(ascending=False)
+        .reset_index()
+        .rename(columns={period_col: period_title})
+    )
+
+
+daily_view = wide_summary(daily_summary, "tu_date", "Date")
+monthly_view = wide_summary(monthly_summary, "tu_month", "Month")
+
+
+
+<h2>Daily Application Distribution — Last 5 Days</h2>
+{html_table(daily_view)}
+
+<h2>Monthly Application Distribution</h2>
+{html_table(monthly_view)}
+
+
+view.columns = [
+    "TU_0_190",
+    "TU_191_199",
+    "TU_200_plus",
+    "FIQM_0_190",
+    "FIQM_191_199",
+    "FIQM_200_plus",
+]
+
+
 headers = "".join(
-    f"<th>{escape(str(c).replace('_', ' '))}</th>"
+    f"<th>{escape(str(c))}</th>"
     for c in frame.columns
 )
