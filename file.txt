@@ -1,7 +1,24 @@
-<p style="margin-top:16px; font-size:12px;">
-    <strong>Please note:</strong> The previous day's figures are subject to
-    updates. Worked alert counts may initially show zero while applications
-    await Operations review. Once reviewed and cleared, these counts may
-    appear in subsequent reports, as the applications table is refreshed
-    once each morning.
-</p>
+# Sum Total Charges within each claim month.
+for pdf in [distribution_pd, timing_pd, merchants_pd]:
+    pdf["monthly_total_charges"] = (
+        pdf.groupby("CLM_YM")["total_charges"]
+        .transform("sum")
+    )
+
+# Add as the rightmost report column.
+distribution_labels["monthly_total_charges"] = "Monthly Total Charges"
+timing_labels["monthly_total_charges"] = "Monthly Total Charges"
+merchant_labels["monthly_total_charges"] = "Monthly Total Charges"
+
+
+distribution_table_html = render_table(
+    distribution_pd, distribution_labels
+)
+
+before_after_table_html = render_table(
+    timing_pd, timing_labels
+)
+
+merchant_table_html = render_table(
+    merchants_pd, merchant_labels
+)
