@@ -32,3 +32,22 @@ monitor_base = (
 monitor_base["worked_alert"] = (
     monitor_base["worked_alert"].fillna(0).astype(int)
 )
+
+
+
+
+worked_daily = (
+    monitor_base.loc[monitor_base["worked_alert"].eq(1)]
+    .groupby("tu_date")["fiqm_application_number"]
+    .nunique()
+    .reset_index(name="Worked_alerts")
+)
+
+daily_view = (
+    daily_view.drop(columns="Worked_alerts", errors="ignore")
+    .merge(worked_daily, on="tu_date", how="left", validate="one_to_one")
+)
+
+daily_view["Worked_alerts"] = (
+    daily_view["Worked_alerts"].fillna(0).astype(int)
+)
