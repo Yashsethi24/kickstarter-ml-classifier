@@ -1,25 +1,10 @@
-monitoring_rows = monitor_base.loc[
-    pd.to_datetime(
-        monitor_base["tu_timestamp"], utc=True, errors="coerce"
-    ) >= fix_timestamp.tz_convert("UTC")
-]
+column_titles = {
+    "tu_date": "Date",
+    "tu_month": "Month",
+    "score_group": "Score Range",
+    "tu_applications": "TransUnion Applications",
+    "fiqm_applications": "FIQM Applications",
+}
 
-if monitoring_rows.empty:
-    report_subject = f"⚪ NOT YET ASSESSED | {base_subject}"
-    subject_color = "#666666"
-
-elif alert_count > 0:
-    report_subject = (
-        f"🔴 ALERT: {alert_count:,} FIQM applications "
-        f"with TU score >=200 | {base_subject}"
-    )
-    subject_color = "#C00000"
-
-else:
-    report_subject = (
-        f"🟢 GREEN: No FIQM applications "
-        f"with TU score >=200 in monitoring period | {base_subject}"
-    )
-    subject_color = "#375623"
-
-subject = report_subject
+daily_summary = daily_summary.rename(columns=column_titles)
+monthly_summary = monthly_summary.rename(columns=column_titles)
