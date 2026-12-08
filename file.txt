@@ -1,10 +1,34 @@
-Hi Alex,
+REVIEW_CSV = "/Workspace/Users/.../review_applications.csv"
+REVIEW_ID_COL = "APPLICATION_NUMBER"  # Your CSV's application-number column
 
-Currently, there is no automated way to retrieve the Trustev data. The Trustev team has proposed setting up an API, which is currently not available on the TD side. This would eliminate the dependency on manual downloads but would be a longer-term solution.
+review = pd.read_csv(REVIEW_CSV, dtype="string")
 
-For now, we intend to run this report for only a few days to validate that everything is working as expected.
+# One row per application prevents the join from multiplying counts
+review_ids = (
+    review[REVIEW_ID_COL]
+    .str.strip()
+    .dropna()
+    .loc[lambda s: s.ne("")]
+    .drop_duplicates()
+    .to_frame(name="fiqm_application_number")
+)
 
-Mary’s team in Operations will be providing us with the worked volumes for the OM5 queue. We can also request them to separately capture the volume of decline and review alerts received from Trustev. Once validated against our data, we can explore leveraging these volumes as a proxy for ongoing monitoring.
+review_ids["worked_alert"] = 1
 
-Thanks,
-Yash
+monitor_base["fiqm_application_number"] = (
+    monitor_base["fiqm_application_number"].astype("string").str.strip()
+)
+
+monitor_base = (
+    monitor_base.drop(columns="worked_alert", errors="ignore")
+    .merge(
+        review_ids,
+        on="fiqm_application_number",
+        how="left",
+        validate="many_to_one"
+    )
+)
+
+monitor_base["worked_alert"] = (
+    monitor_base["worked_alert"].fillna(0).astype(int)
+)
