@@ -1,53 +1,11 @@
-REVIEW_CSV = "/Workspace/Users/.../review_applications.csv"
-REVIEW_ID_COL = "APPLICATION_NUMBER"  # Your CSV's application-number column
+# Keep unknown columns internally for validation.
+summary_internal_labels = {
+    **summary_labels,
+    "num_unknown": "Unknown Apps",
+    "loss_unknown": "Unknown Loss"
+}
 
-review = pd.read_csv(REVIEW_CSV, dtype="string")
-
-# One row per application prevents the join from multiplying counts
-review_ids = (
-    review[REVIEW_ID_COL]
-    .str.strip()
-    .dropna()
-    .loc[lambda s: s.ne("")]
-    .drop_duplicates()
-    .to_frame(name="fiqm_application_number")
-)
-
-review_ids["worked_alert"] = 1
-
-monitor_base["fiqm_application_number"] = (
-    monitor_base["fiqm_application_number"].astype("string").str.strip()
-)
-
-monitor_base = (
-    monitor_base.drop(columns="worked_alert", errors="ignore")
-    .merge(
-        review_ids,
-        on="fiqm_application_number",
-        how="left",
-        validate="many_to_one"
-    )
-)
-
-monitor_base["worked_alert"] = (
-    monitor_base["worked_alert"].fillna(0).astype(int)
-)
-
-
-
-
-worked_daily = (
-    monitor_base.loc[monitor_base["worked_alert"].eq(1)]
-    .groupby("tu_date")["fiqm_application_number"]
-    .nunique()
-    .reset_index(name="Worked_alerts")
-)
-
-daily_view = (
-    daily_view.drop(columns="Worked_alerts", errors="ignore")
-    .merge(worked_daily, on="tu_date", how="left", validate="one_to_one")
-)
-
-daily_view["Worked_alerts"] = (
-    daily_view["Worked_alerts"].fillna(0).astype(int)
+summary_pd = prepare_report_data(
+    monthly_strategy_summary,
+    summary_internal_labels
 )
