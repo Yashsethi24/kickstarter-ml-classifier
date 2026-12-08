@@ -1,11 +1,7 @@
-# Keep unknown columns internally for validation.
-summary_internal_labels = {
-    **summary_labels,
-    "num_unknown": "Unknown Apps",
-    "loss_unknown": "Unknown Loss"
-}
-
-summary_pd = prepare_report_data(
-    monthly_strategy_summary,
-    summary_internal_labels
-)
+<p style="margin-top:16px; font-size:12px;">
+    <strong>Please note:</strong> The previous day's figures are subject to
+    updates. Worked alert counts may initially show zero while applications
+    await Operations review. Once reviewed and cleared, these counts may
+    appear in subsequent reports, as the applications table is refreshed
+    once each morning.
+</p>
