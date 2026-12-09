@@ -1,6 +1,6 @@
 %sql
 SELECT
-    Application_Number,
+    TO_DATE(CAST(Application_Date AS STRING), 'yyyyMMdd') AS Application_Date,
     Application_Date,
     CAST(IDXSC100 AS INT) AS IDXSC100,
     CAST(IDXSC102 AS INT) AS IDXSC102,
