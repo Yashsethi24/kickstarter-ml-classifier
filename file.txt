@@ -1,1 +1,224 @@
-final[pd.to_datetime(final['AS_OF_DATE']).dt.normalize() == pd.Timestamp('2026-10-18')]
+# Databricks notebook source
+"""Synchronize the VIP hotlist. Run with an existing Databricks Spark session.
+
+Importing this module does not write anything. Running it as a notebook/script
+calls sync_vip_hotlist(spark), which applies changes by default.
+Run only one writer for this category at a time; the source must be complete.
+"""
+
+TARGET_TABLE = "canada_adhoc.frapp_ca_hotlist"
+CATEGORY = "CA_AF_VIP_HOTLIST"
+VIP_SQL = """
+SELECT DISTINCT
+    concat('004CF0', c.cust_no, 'C') AS name,
+    'NULL' AS value
+FROM caedw_ca.account ac
+INNER JOIN caedw_ca.customer_account cuac ON ac.acct_id = cuac.acct_id
+INNER JOIN caedw_ca.customer c ON cuac.cust_id = c.cust_id
+WHERE EXISTS (
+    SELECT 1
+    FROM hive_metastore.tsys.v_cfm_tsys_tdct_acct_slim s
+    WHERE s.ACCT_NUM_TA1 = ac.acct_no
+      AND s.TYPEC_VIP = '1'
+      AND s.ACCT_NUM_XFER_TO = 0
+)
+  AND c.cust_no != ''
+  AND c.cust_no NOT LIKE '%-%'
+"""
+
+
+def enabled_literals(type_name):
+    """SQL values matching the target's actual enabled-column type."""
+    if type_name == "boolean":
+        return "true", "false"
+    if type_name == "string":
+        return "'true'", "'false'"
+    raise ValueError("is_enabled must be BOOLEAN or STRING; got " + type_name)
+
+
+def require_columns(spark, table, required):
+    fields = {field.name.lower(): field.dataType.simpleString()
+              for field in spark.table(table).schema.fields}
+    missing = set(required) - set(fields)
+    if missing:
+        raise ValueError(f"{table}: missing columns {sorted(missing)}")
+    return fields
+
+
+def validate_schema(spark, target_table):
+    """Fail before writing rather than guessing a schema or flag encoding."""
+    fields = require_columns(spark, target_table, {
+        "category", "name", "value", "is_enabled", "status", "comments",
+        "last_updated_by", "last_updated_time", "valid_to",
+    })
+    for column in ("category", "name", "value", "status", "comments",
+                   "last_updated_by"):
+        if fields[column] != "string":
+            raise ValueError(f"{target_table}.{column} must be STRING")
+    for column in ("last_updated_time", "valid_to"):
+        allowed = {"string", "timestamp", "timestamp_ntz"}
+        if column == "valid_to":
+            allowed.add("date")
+        if fields[column] not in allowed:
+            raise ValueError(f"Unsupported {column} type: {fields[column]}")
+    enabled_literals(fields["is_enabled"])
+    return fields
+
+
+def build_actions(vips, current):
+    """One action per name; current has unique names and a Boolean _enabled."""
+    from pyspark.sql import functions as F
+
+    joined = vips.alias("v").join(current.alias("t"), "name", "left")
+    # Presence uses a separate marker because a stored flag can be NULL.
+    inserts = joined.where(F.col("t._present").isNull()).select(
+        "name", F.lit("INSERT").alias("action"))
+    reenables = joined.where(
+        F.col("t._present").isNotNull()
+        & ~F.coalesce(F.col("t._enabled"), F.lit(False))
+    ).select("name", F.lit("REENABLE").alias("action"))
+    disables = current.where(F.col("_enabled") == True).join(  # noqa: E712
+        vips.select("name"), "name", "left_anti"
+    ).select("name", F.lit("DISABLE").alias("action"))
+    return inserts.unionByName(reenables).unionByName(disables)
+
+
+def sync_vip_hotlist(spark, *, apply_changes=True, target_table=TARGET_TABLE,
+                     category=CATEGORY, vip_df=None):
+    """Preview and optionally apply the sync; return planned counts and outcome.
+
+    vip_df is an optional complete (name, value) DataFrame for integration tests
+    or a caller-owned snapshot. Ordinary notebook runs use VIP_SQL.
+    """
+    import re
+    from delta.tables import DeltaTable
+    from pyspark.sql import functions as F
+
+    # Identifiers are configuration, never arbitrary SQL fragments.
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*){1,2}",
+                        target_table):
+        raise ValueError("Use a two- or three-part unquoted target table name")
+    fields = validate_schema(spark, target_table)
+    delta_target = DeltaTable.forName(spark, target_table)  # Also verifies Delta support.
+    true_sql, false_sql = enabled_literals(fields["is_enabled"])
+
+    if vip_df is None:
+        require_columns(spark, "caedw_ca.account", {"acct_id", "acct_no"})
+        require_columns(spark, "caedw_ca.customer_account", {"acct_id", "cust_id"})
+        customer_fields = require_columns(
+            spark, "caedw_ca.customer", {"cust_id", "cust_no"})
+        if customer_fields["cust_no"] != "string":
+            raise ValueError("cust_no must be STRING to preserve customer identifiers")
+        require_columns(spark, "hive_metastore.tsys.v_cfm_tsys_tdct_acct_slim",
+                        {"acct_num_ta1", "typec_vip", "acct_num_xfer_to"})
+        vip_df = spark.sql(VIP_SQL)
+
+    if vip_df.schema["name"].dataType.simpleString() != "string":
+        raise ValueError("VIP names must be STRING")
+    if vip_df.where(F.col("name").isNull() | (F.col("name") == "")).limit(1).count():
+        raise ValueError("VIP list contains missing names")
+    # DISTINCT is intentional: a customer can be linked to multiple VIP accounts.
+    vips = vip_df.select("name").distinct().withColumn("value", F.lit("NULL")).cache()
+    current = None
+    actions = None
+    try:
+        vip_count = vips.count()
+        if vip_count == 0:
+            raise ValueError("VIP list is empty; no hotlist changes were applied")
+        vips.createOrReplaceTempView("VIP_CIFS")
+        scoped = spark.table(target_table).where(F.col("category") == category)
+        current = scoped.select("name", "is_enabled").cache()
+        current.count()
+        if current.where(F.col("name").isNull() | (F.col("name") == "")).limit(1).count():
+            raise ValueError("VIP category contains missing names; resolve before syncing")
+        if current.groupBy("name").count().where("count > 1").limit(1).count():
+            raise ValueError("Duplicate hotlist names within VIP category; no changes applied")
+        if fields["is_enabled"] == "string":
+            bad_flags = current.where(
+                F.col("is_enabled").isNotNull()
+                & ~F.col("is_enabled").isin("true", "false", "True", "False"))
+            if bad_flags.limit(1).count():
+                raise ValueError("Unrecognized is_enabled string; expected true/false")
+            enabled = F.lower(F.col("is_enabled")) == "true"
+        else:
+            enabled = F.col("is_enabled")
+        current_flags = current.select(
+            "name", enabled.alias("_enabled"), F.lit(True).alias("_present"))
+        actions = build_actions(vips, current_flags).cache()
+        counts = {"INSERT": 0, "REENABLE": 0, "DISABLE": 0}
+        counts.update({row.action: row["count"]
+                       for row in actions.groupBy("action").count().collect()})
+        print(f"Current VIP customers: {vip_count:,}")
+        print(f"Planned actions: {counts}")
+        for action, count in counts.items():
+            if count:
+                print(f"Sample {action} (up to 10):")
+                actions.where(F.col("action") == action).orderBy("name").show(10, False)
+        result = {"vip_count": vip_count, "planned_actions": counts,
+                  "applied": False, "verified": False}
+        if not apply_changes:
+            return result
+
+        # Literal Column expressions avoid interpolating user/category strings into SQL.
+        user = spark.sql("SELECT current_user() AS user").first().user
+        run_time = spark.sql("SELECT current_timestamp() AS ts").first().ts
+        audit = {
+            "status": F.lit("UPDATED"),
+            "last_updated_by": F.lit(user),
+            "last_updated_time": F.lit(run_time).cast(fields["last_updated_time"]),
+        }
+        if sum(counts.values()):
+            (delta_target.alias("t").merge(
+                actions.alias("s"),
+                (F.col("t.category") == F.lit(category))
+                & (F.col("t.name") == F.col("s.name")),
+            ).whenMatchedUpdate(
+                condition="s.action IN ('REENABLE', 'DISABLE')",
+                set={**audit,
+                     "is_enabled": F.when(F.col("s.action") == "DISABLE",
+                                           F.expr(false_sql)).otherwise(F.expr(true_sql)),
+                     "comments": F.when(F.col("s.action") == "DISABLE",
+                                        F.lit("No longer VIP - disabled"))
+                                  .otherwise(F.lit("VIP returned - re-enabled"))},
+            ).whenNotMatchedInsert(
+                condition="s.action = 'INSERT'",
+                values={**audit, "category": F.lit(category), "name": F.col("s.name"),
+                        "value": F.lit("NULL"), "is_enabled": F.expr(true_sql),
+                        "comments": F.lit("New Value Added"),
+                        "valid_to": F.lit("2050-12-31").cast(fields["valid_to"])},
+            ).execute())
+        result["applied"] = True
+
+        # Read the target again after the write; never verify against the old cache.
+        spark.catalog.refreshTable(target_table)
+        after = spark.table(target_table).where(F.col("category") == category)
+        if fields["is_enabled"] == "string":
+            after_enabled = F.lower(F.col("is_enabled")) == "true"
+        else:
+            after_enabled = F.col("is_enabled")
+        active = after.where(after_enabled).select("name")
+        missing = vips.select("name").join(active, "name", "left_anti").count()
+        extra = active.join(vips.select("name"), "name", "left_anti").count()
+        duplicates = after.groupBy("name").count().where("count > 1").count()
+        if missing or extra or duplicates:
+            raise RuntimeError(
+                "Post-merge verification failed (the merge may already be committed): "
+                f"missing={missing}, extra={extra}, duplicate_names={duplicates}. "
+                "Check for concurrent writes or source changes before rerunning.")
+        result["verified"] = True
+        print("Verified: enabled hotlist names match the complete current VIP list.")
+        print(f"Completed actions: {counts}")
+        return result
+    finally:
+        if actions is not None:
+            actions.unpersist()
+        if current is not None:
+            current.unpersist()
+        vips.unpersist()
+
+
+# COMMAND ----------
+
+if __name__ == "__main__":
+    # For a read-only preview instead, set apply_changes=False.
+    sync_result = sync_vip_hotlist(spark, apply_changes=True)
