@@ -1,64 +1,26 @@
-import pandas as pd
-import numpy as np
-import matplotlib.pyplot as plt
-
-df = final_MBNA.copy()
-
-score_cols = ['IDXSC100', 'IDXSY100', 'IDXFP101']
-
-# Create combined fraud flag
-df['Fraud_Flag'] = (
-    (pd.to_numeric(df['Confirmed_fraud'], errors='coerce') == 1) |
-    (pd.to_numeric(df['Suspected_fraud'], errors='coerce') == 1)
-).astype(int)
-
-# Convert scores to numeric
-for col in score_cols:
-    df[col] = pd.to_numeric(df[col], errors='coerce')
-
-total_fraud = df['Fraud_Flag'].sum()
-total_apps = len(df)
-
-results = {}
-
-for col in score_cols:
-
-    report = (
-        df.groupby(col)
-        .agg(
-            Total_Apps=('Fraud_Flag', 'size'),
-            Fraud_Apps=('Fraud_Flag', 'sum')
-        )
-        .sort_index(ascending=False)
-        .cumsum()
-        .reset_index()
-        .rename(columns={col: 'Threshold'})
-    )
-
-    report['Non_Fraud_Apps'] = (
-        report['Total_Apps'] - report['Fraud_Apps']
-    )
-
-    report['FPR'] = (
-        report['Non_Fraud_Apps'] /
-        report['Fraud_Apps'].replace(0, np.nan)
-    ).round(2)
-
-    report['Fraud_Rate_%'] = (
-        report['Fraud_Apps'] / report['Total_Apps'] * 100
-    ).round(2)
-
-    report['Fraud_Capture_%'] = (
-        report['Fraud_Apps'] / total_fraud * 100
-    ).round(2)
-
-    report['Alert_Rate_%'] = (
-        report['Total_Apps'] / total_apps * 100
-    ).round(2)
-
-    results[col] = report.reset_index(drop=True)
-
-# Display reports
-for col in score_cols:
-    print(f'\nThreshold Analysis: {col}')
-    display(results[col])
+E612329236
+E612326639
+E612326577
+E612331903
+E612331517
+E612327570
+E612326514
+E612326761
+E612327852
+E612327892
+E612327304
+E612328017
+E612331559
+E612330484
+E612330691
+E612330013
+E612330808
+E612330573
+E612329346
+E612330782
+E612331139
+E612329389
+E612327834
+E612327328
+E612326533
+E612326831
