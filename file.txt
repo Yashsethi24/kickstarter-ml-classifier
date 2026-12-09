@@ -1,11 +1,64 @@
-WHEN MATCHED
-  AND (target.is_enabled = 'false' OR target.is_enabled IS NULL)
-THEN UPDATE SET
-  target.is_enabled = 'true'
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
 
+df = final_MBNA.copy()
 
-WHEN NOT MATCHED BY SOURCE
-  AND target.category = 'CA_AF_VIP_HOTLIST'
-  AND target.is_enabled = 'true'
-THEN UPDATE SET
-  target.is_enabled = 'false'
+score_cols = ['IDXSC100', 'IDXSY100', 'IDXFP101']
+
+# Create combined fraud flag
+df['Fraud_Flag'] = (
+    (pd.to_numeric(df['Confirmed_fraud'], errors='coerce') == 1) |
+    (pd.to_numeric(df['Suspected_fraud'], errors='coerce') == 1)
+).astype(int)
+
+# Convert scores to numeric
+for col in score_cols:
+    df[col] = pd.to_numeric(df[col], errors='coerce')
+
+total_fraud = df['Fraud_Flag'].sum()
+total_apps = len(df)
+
+results = {}
+
+for col in score_cols:
+
+    report = (
+        df.groupby(col)
+        .agg(
+            Total_Apps=('Fraud_Flag', 'size'),
+            Fraud_Apps=('Fraud_Flag', 'sum')
+        )
+        .sort_index(ascending=False)
+        .cumsum()
+        .reset_index()
+        .rename(columns={col: 'Threshold'})
+    )
+
+    report['Non_Fraud_Apps'] = (
+        report['Total_Apps'] - report['Fraud_Apps']
+    )
+
+    report['FPR'] = (
+        report['Non_Fraud_Apps'] /
+        report['Fraud_Apps'].replace(0, np.nan)
+    ).round(2)
+
+    report['Fraud_Rate_%'] = (
+        report['Fraud_Apps'] / report['Total_Apps'] * 100
+    ).round(2)
+
+    report['Fraud_Capture_%'] = (
+        report['Fraud_Apps'] / total_fraud * 100
+    ).round(2)
+
+    report['Alert_Rate_%'] = (
+        report['Total_Apps'] / total_apps * 100
+    ).round(2)
+
+    results[col] = report.reset_index(drop=True)
+
+# Display reports
+for col in score_cols:
+    print(f'\nThreshold Analysis: {col}')
+    display(results[col])
