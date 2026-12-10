@@ -1,53 +1,10 @@
-MBNA_blocks_hist = pd.read_csv(
-    historical_file_path,
-    dtype={'ACCT_NUM_TA1': str}
-)
+E612334057
+E612332010
+E612332341
+E612333850
 
-MBNA_blocks_hist['Run_Date'] = pd.to_datetime(
-    MBNA_blocks_hist['Run_Date'],
-    errors='coerce'
-).dt.normalize()
-
-today_dt = pd.Timestamp.today().normalize()
-
-# Retain all historical cards except today's cards
-MBNA_blocks_latest = MBNA_blocks_hist.loc[
-    MBNA_blocks_hist['Run_Date'] < today_dt
-].copy()
-
-# Remove missing account numbers
-MBNA_blocks_latest = MBNA_blocks_latest.dropna(
-    subset=['ACCT_NUM_TA1']
-)
-
-
-
-for name, df in {
-    'Original Historical CSV': MBNA_blocks_hist,
-    'After Date Filtering': MBNA_blocks_latest,
-    'After SQL Merge': MBNA_blocks_hist_status
-}.items():
-
-    print(f'\n{name}')
-    print(f'Total Records: {len(df)}')
-    print(f"Unique Cards: {df['ACCT_NUM_TA1'].nunique()}")
-    print(df.groupby('Run_Date')['ACCT_NUM_TA1']
-          .nunique().sort_index())
-
-
-
-MBNA_blocks_hist = (
-    pd.concat(
-        [MBNA_blocks_hist, newly_blocked_cards],
-        ignore_index=True
-    )
-    .drop_duplicates(
-        subset=['ACCT_NUM_TA1'],
-        keep='first'
-    )
-)
-
-MBNA_blocks_hist.to_csv(
-    historical_file_path,
-    index=False
-)
+E612333003
+E612331953
+E612332346
+E612332118
+E612333883
