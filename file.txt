@@ -1,10 +1,115 @@
-%sql
-SELECT
-    TO_DATE(CAST(Application_Date AS STRING), 'yyyyMMdd') AS Application_Date,
-    Application_Date,
-    CAST(IDXSC100 AS INT) AS IDXSC100,
-    CAST(IDXSC102 AS INT) AS IDXSC102,
-    CAST(IDXSY100 AS INT) AS IDXSY100,
-    CAST(IDXFP101 AS INT) AS IDXFP101
-FROM hive_metastore.canada_adhoc.tu_idx_applications_w_scores
-WHERE LEFT(Application_Number, 1) IN ('A', 'B', 'C', 'D', 'E', 'F');
+# Create application month
+df['App_Month'] = pd.to_datetime(
+    df['Application_Date'], errors='coerce'
+).dt.to_period('M')
+
+monthly_results = {}
+
+for col in score_cols:
+
+    # Use the same thresholds as the overall report
+    thresholds = results[col]['Threshold'].tolist()
+
+    monthly_reports = []
+
+    for month, month_df in df.groupby('App_Month'):
+
+        month_total_apps = len(month_df)
+        month_total_fraud = month_df['Fraud_Flag'].sum()
+
+        report = (
+            month_df.groupby(col)
+            .agg(
+                Total_Apps=('Fraud_Flag', 'size'),
+                Fraud_Apps=('Fraud_Flag', 'sum')
+            )
+            .reindex(thresholds, fill_value=0)
+            .sort_index(ascending=False)
+            .cumsum()
+            .reset_index()
+            .rename(columns={col: 'Threshold'})
+        )
+
+        report['Non_Fraud_Apps'] = (
+            report['Total_Apps'] - report['Fraud_Apps']
+        )
+
+        report['FPR'] = (
+            report['Non_Fraud_Apps'] /
+            report['Fraud_Apps'].replace(0, np.nan)
+        ).round(2)
+
+        report['Fraud_Rate_%'] = (
+            report['Fraud_Apps'] /
+            report['Total_Apps'].replace(0, np.nan) * 100
+        ).round(2)
+
+        report['Fraud_Capture_%'] = (
+            report['Fraud_Apps'] /
+            (month_total_fraud if month_total_fraud else np.nan) * 100
+        ).round(2)
+
+        report['Alert_Rate_%'] = (
+            report['Total_Apps'] / month_total_apps * 100
+        ).round(2)
+
+        report.insert(0, 'App_Month', str(month))
+
+        monthly_reports.append(report)
+
+    monthly_results[col] = pd.concat(
+        monthly_reports, ignore_index=True
+    )
+
+# Display monthly reports
+for col in score_cols:
+    print(f'\nMonthly Threshold Analysis: {col}')
+    display(monthly_results[col])
+
+
+
+pivot_results = {}
+
+metrics = [
+    'Total_Apps',
+    'Fraud_Apps',
+    'Non_Fraud_Apps',
+    'FPR',
+    'Fraud_Rate_%',
+    'Fraud_Capture_%',
+    'Alert_Rate_%'
+]
+
+for col in score_cols:
+
+    overall = results[col].copy()
+    overall['App_Month'] = 'Overall'
+
+    combined = pd.concat(
+        [overall, monthly_results[col]],
+        ignore_index=True
+    )
+
+    months = sorted(
+        monthly_results[col]['App_Month'].unique()
+    )
+
+    pivot = combined.pivot(
+        index='Threshold',
+        columns='App_Month',
+        values=metrics
+    )
+
+    pivot = pivot.reindex(
+        columns=pd.MultiIndex.from_product(
+            [metrics, ['Overall'] + months],
+            names=pivot.columns.names
+        )
+    )
+
+    pivot_results[col] = pivot.sort_index(ascending=False)
+
+    print(f'\nConsolidated Threshold Analysis: {col}')
+    display(pivot_results[col])
+
+
