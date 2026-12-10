@@ -1,33 +1,48 @@
-import os
+historical_path = os.path.join(Filepath, "Historical.csv")
 
-blocked_cards_path = (
-    r"/Workspace/Users/rajshreyas.penukonda@td.com/"
-    r"Applications Fraud/Data/Cards_Sent_For_Blocking.csv"
+count_records = len(cards_to_send)
+
+if count_records > 0:
+    daily_path = os.path.join(
+        Filepath,
+        Filename_daily + ".csv"
+    )
+
+    # Preserve an existing daily file by using a unique filename.
+    if os.path.exists(daily_path):
+        run_suffix = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        daily_path = os.path.join(
+            Filepath,
+            f"{Filename_daily}_{run_suffix}.csv"
+        )
+
+    # Write the blocking file first.
+    cards_to_send[["ACCT_NUM_TA1"]].to_csv(
+        daily_path,
+        mode="x",
+        index=False,
+        header=False
+    )
+
+    # Record only the cards successfully written to the daily file.
+    cards_to_send[["ACCT_NUM_TA1"]].to_csv(
+        blocked_cards_path,
+        mode="a",
+        index=False,
+        header=False
+    )
+
+    print(f"Daily CSV created with {count_records} cards.")
+    print(daily_path)
+
+else:
+    print("No new cards found. Daily CSV not created.")
+
+# Save the COMPLETE history, including updates from cells 6 and 7.
+# Keep this outside the if statement so recovered cards are retained.
+DF_HIST.to_csv(
+    historical_path,
+    index=False
 )
 
-blocked_cards = pd.read_csv(blocked_cards_path, dtype=str)
-
-# Normalize card numbers for comparison.
-hist_cards = DF_HIST["ACCT_NUM_TA1"].astype("string").str.strip()
-sent_cards = (
-    blocked_cards["Card"]
-    .astype("string")
-    .str.strip()
-    .dropna()
-)
-
-valid_cards = (
-    hist_cards.notna()
-    & ~hist_cards.isin(["", "None", "nan", "NaN", "<NA>"])
-)
-
-# Keep DF_HIST intact. Select new cards separately.
-cards_to_send = DF_HIST.loc[
-    valid_cards & ~hist_cards.isin(sent_cards)
-].copy()
-
-cards_to_send["ACCT_NUM_TA1"] = hist_cards.loc[cards_to_send.index]
-
-cards_to_send = cards_to_send.drop_duplicates(
-    subset=["ACCT_NUM_TA1"]
-)
+print(f"Historical file saved with {len(DF_HIST)} rows.")
