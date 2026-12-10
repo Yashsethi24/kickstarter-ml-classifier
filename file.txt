@@ -1,10 +1,73 @@
-E612334057
-E612332010
-E612332341
-E612333850
+SELECT ACCT_NUM_TA1, COUNT(*) AS row_count
+FROM tsys.v_cfm_tsys_mbna_acct_slim
+WHERE AS_OF_DATE = (
+    SELECT MAX(AS_OF_DATE)
+    FROM tsys.v_cfm_tsys_mbna_acct_slim
+    WHERE AS_OF_DATE <= CURRENT_DATE()
+)
+GROUP BY ACCT_NUM_TA1
+HAVING COUNT(*) > 1 OR ACCT_NUM_TA1 IS NULL OR ACCT_NUM_TA1 = '';
 
-E612333003
-E612331953
-E612332346
-E612332118
-E612333883
+WITH november_accounts AS (
+    -- Unique account keys prevent repeated application records
+    -- from multiplying balances.
+    SELECT DISTINCT
+        TRY_CAST(ACCOUNT_NUMBER AS DECIMAL(38, 0)) AS account_key
+    FROM hive_metastore.fiqm.applications
+    WHERE LOAD_DATE >= DATE '2026-11-01'
+      AND LOAD_DATE <  DATE '2026-12-01'
+      AND ACCOUNT_NUMBER RLIKE '^[0-9]+$'
+),
+
+snapshot_date AS (
+    SELECT MAX(AS_OF_DATE) AS balance_as_of_date
+    FROM tsys.v_cfm_tsys_mbna_acct_slim
+    WHERE AS_OF_DATE <= CURRENT_DATE()
+),
+
+suspected_accounts AS (
+    SELECT
+        s.ACCT_NUM_TA1,
+        s.AS_OF_DATE,
+        s.CUR_BAL_TOT
+    FROM tsys.v_cfm_tsys_mbna_acct_slim s
+    INNER JOIN snapshot_date d
+        ON s.AS_OF_DATE = d.balance_as_of_date
+    WHERE s.STATC_TIERED_AUTH IN ('L7', 'L8')
+      -- APPLID is stored as DOUBLE: retain exact integer keys.
+      AND s.APPLID = FLOOR(s.APPLID)
+      AND s.APPLID BETWEEN 0 AND 9007199254740991
+      AND EXISTS (
+          SELECT 1
+          FROM november_accounts a
+          WHERE a.account_key = CAST(s.APPLID AS DECIMAL(38, 0))
+      )
+),
+
+balance_counts AS (
+    SELECT
+        AS_OF_DATE,
+        CUR_BAL_TOT AS current_total_balance,
+        COUNT(*) AS account_count
+    FROM suspected_accounts
+    WHERE CUR_BAL_TOT IS NOT NULL
+    GROUP BY AS_OF_DATE, CUR_BAL_TOT
+)
+
+SELECT
+    AS_OF_DATE AS balance_as_of_date,
+    current_total_balance,
+    account_count,
+    SUM(account_count) OVER (
+        ORDER BY current_total_balance
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS cumulative_accounts,
+    ROUND(
+        100.0 * SUM(account_count) OVER (
+            ORDER BY current_total_balance
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) / SUM(account_count) OVER (),
+        2
+    ) AS cumulative_account_pct
+FROM balance_counts
+ORDER BY current_total_balance;
