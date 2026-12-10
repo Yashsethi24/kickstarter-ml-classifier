@@ -1,115 +1,53 @@
-# Create application month
-df['App_Month'] = pd.to_datetime(
-    df['Application_Date'], errors='coerce'
-).dt.to_period('M')
+MBNA_blocks_hist = pd.read_csv(
+    historical_file_path,
+    dtype={'ACCT_NUM_TA1': str}
+)
 
-monthly_results = {}
+MBNA_blocks_hist['Run_Date'] = pd.to_datetime(
+    MBNA_blocks_hist['Run_Date'],
+    errors='coerce'
+).dt.normalize()
 
-for col in score_cols:
+today_dt = pd.Timestamp.today().normalize()
 
-    # Use the same thresholds as the overall report
-    thresholds = results[col]['Threshold'].tolist()
+# Retain all historical cards except today's cards
+MBNA_blocks_latest = MBNA_blocks_hist.loc[
+    MBNA_blocks_hist['Run_Date'] < today_dt
+].copy()
 
-    monthly_reports = []
-
-    for month, month_df in df.groupby('App_Month'):
-
-        month_total_apps = len(month_df)
-        month_total_fraud = month_df['Fraud_Flag'].sum()
-
-        report = (
-            month_df.groupby(col)
-            .agg(
-                Total_Apps=('Fraud_Flag', 'size'),
-                Fraud_Apps=('Fraud_Flag', 'sum')
-            )
-            .reindex(thresholds, fill_value=0)
-            .sort_index(ascending=False)
-            .cumsum()
-            .reset_index()
-            .rename(columns={col: 'Threshold'})
-        )
-
-        report['Non_Fraud_Apps'] = (
-            report['Total_Apps'] - report['Fraud_Apps']
-        )
-
-        report['FPR'] = (
-            report['Non_Fraud_Apps'] /
-            report['Fraud_Apps'].replace(0, np.nan)
-        ).round(2)
-
-        report['Fraud_Rate_%'] = (
-            report['Fraud_Apps'] /
-            report['Total_Apps'].replace(0, np.nan) * 100
-        ).round(2)
-
-        report['Fraud_Capture_%'] = (
-            report['Fraud_Apps'] /
-            (month_total_fraud if month_total_fraud else np.nan) * 100
-        ).round(2)
-
-        report['Alert_Rate_%'] = (
-            report['Total_Apps'] / month_total_apps * 100
-        ).round(2)
-
-        report.insert(0, 'App_Month', str(month))
-
-        monthly_reports.append(report)
-
-    monthly_results[col] = pd.concat(
-        monthly_reports, ignore_index=True
-    )
-
-# Display monthly reports
-for col in score_cols:
-    print(f'\nMonthly Threshold Analysis: {col}')
-    display(monthly_results[col])
+# Remove missing account numbers
+MBNA_blocks_latest = MBNA_blocks_latest.dropna(
+    subset=['ACCT_NUM_TA1']
+)
 
 
 
-pivot_results = {}
+for name, df in {
+    'Original Historical CSV': MBNA_blocks_hist,
+    'After Date Filtering': MBNA_blocks_latest,
+    'After SQL Merge': MBNA_blocks_hist_status
+}.items():
 
-metrics = [
-    'Total_Apps',
-    'Fraud_Apps',
-    'Non_Fraud_Apps',
-    'FPR',
-    'Fraud_Rate_%',
-    'Fraud_Capture_%',
-    'Alert_Rate_%'
-]
+    print(f'\n{name}')
+    print(f'Total Records: {len(df)}')
+    print(f"Unique Cards: {df['ACCT_NUM_TA1'].nunique()}")
+    print(df.groupby('Run_Date')['ACCT_NUM_TA1']
+          .nunique().sort_index())
 
-for col in score_cols:
 
-    overall = results[col].copy()
-    overall['App_Month'] = 'Overall'
 
-    combined = pd.concat(
-        [overall, monthly_results[col]],
+MBNA_blocks_hist = (
+    pd.concat(
+        [MBNA_blocks_hist, newly_blocked_cards],
         ignore_index=True
     )
-
-    months = sorted(
-        monthly_results[col]['App_Month'].unique()
+    .drop_duplicates(
+        subset=['ACCT_NUM_TA1'],
+        keep='first'
     )
+)
 
-    pivot = combined.pivot(
-        index='Threshold',
-        columns='App_Month',
-        values=metrics
-    )
-
-    pivot = pivot.reindex(
-        columns=pd.MultiIndex.from_product(
-            [metrics, ['Overall'] + months],
-            names=pivot.columns.names
-        )
-    )
-
-    pivot_results[col] = pivot.sort_index(ascending=False)
-
-    print(f'\nConsolidated Threshold Analysis: {col}')
-    display(pivot_results[col])
-
-
+MBNA_blocks_hist.to_csv(
+    historical_file_path,
+    index=False
+)
