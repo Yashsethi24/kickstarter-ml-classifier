@@ -1,9 +1,46 @@
-E612337008
-E612335283
-E612336514
+import pandas as pd
+import os
+import re
+
+folder_path = "/Workspace/Users/<user_email>/Applications Fraud/TU IDX/Daily Files Cust2TU"
+
+start_date = "20260801"
+end_date = "20261110"
+
+files = sorted([
+    f for f in os.listdir(folder_path)
+    if re.fullmatch(r"\d{8}\.csv", f)
+    and start_date <= f[:8] <= end_date
+])
+
+df_list = []
+
+for file in files:
+    temp_df = pd.read_csv(os.path.join(folder_path, file))
+
+    temp_df["File_Date"] = pd.to_datetime(
+        file[:8], format="%Y%m%d"
+    )
+
+    df_list.append(temp_df)
+
+final_df = pd.concat(df_list, ignore_index=True) if df_list else pd.DataFrame()
+
+print("Total files read:", len(files))
+print("Total records:", len(final_df))
 
 
-E612335853
-E612336091
-E612334901
-E612335259
+
+
+expected_dates = pd.date_range(
+    start="2026-08-01",
+    end="2026-11-10"
+).strftime("%Y%m%d")
+
+available_dates = [f[:8] for f in files]
+
+missing_dates = sorted(set(expected_dates) - set(available_dates))
+
+print("Expected files:", len(expected_dates))
+print("Missing files:", len(missing_dates))
+print(missing_dates)
