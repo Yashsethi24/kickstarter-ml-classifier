@@ -1,48 +1,77 @@
-historical_path = os.path.join(Filepath, "Historical.csv")
+EMAIL_COL = "Email"
 
-count_records = len(cards_to_send)
 
-if count_records > 0:
-    daily_path = os.path.join(
-        Filepath,
-        Filename_daily + ".csv"
+def normalize_email(series):
+    return (
+        series.fillna("")
+        .astype(str)
+        .str.strip()
+        .str.lower()
     )
 
-    # Preserve an existing daily file by using a unique filename.
-    if os.path.exists(daily_path):
-        run_suffix = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        daily_path = os.path.join(
-            Filepath,
-            f"{Filename_daily}_{run_suffix}.csv"
-        )
+def prepare_matching_fields(df):
 
-    # Write the blocking file first.
-    cards_to_send[["ACCT_NUM_TA1"]].to_csv(
-        daily_path,
-        mode="x",
-        index=False,
-        header=False
+    keys = pd.DataFrame(index=df.index)
+
+    keys["tu_request_id"] = (
+        df[ID_COL].astype("string").str.strip().fillna("")
     )
 
-    # Record only the cards successfully written to the daily file.
-    cards_to_send[["ACCT_NUM_TA1"]].to_csv(
-        blocked_cards_path,
-        mode="a",
-        index=False,
-        header=False
+    keys["match_timestamp"] = pd.to_datetime(
+        df[TIMESTAMP_COL], utc=True, errors="coerce"
+    ).dt.date
+
+    keys["match_name"] = normalized_name(
+        df[FIRST_COL], df[LAST_COL]
     )
 
-    print(f"Daily CSV created with {count_records} cards.")
-    print(daily_path)
+    keys["match_phone"] = normalize_phone(df[PHONE_COL])
 
-else:
-    print("No new cards found. Daily CSV not created.")
+    keys["match_postal"] = normalize_postal(df[POSTAL_COL])
 
-# Save the COMPLETE history, including updates from cells 6 and 7.
-# Keep this outside the if statement so recovered cards are retained.
-DF_HIST.to_csv(
-    historical_path,
-    index=False
+    keys["match_email"] = normalize_email(df[EMAIL_COL])
+
+    return keys.drop_duplicates()
+
+
+
+keys = prepare_matching_fields(raw_tu)
+
+selected_customers = spark.createDataFrame(
+    list(keys.itertuples(index=False, name=None)),
+    """
+    tu_request_id string,
+    match_timestamp date,
+    match_name string,
+    match_phone string,
+    match_postal string,
+    match_email string
+    """
 )
 
-print(f"Historical file saved with {len(DF_HIST)} rows.")
+selected_customers.createOrReplaceTempView(
+    "selected_customers"
+)
+
+OR (
+    c.match_email <> ''
+    AND LOWER(TRIM(app.Email)) = c.match_email
+)
+
+
+ON (
+    -- Existing normalized name condition
+    name_condition
+
+    AND (
+        postal_condition
+
+        OR phone_condition
+
+        OR (
+            c.match_email <> ''
+            AND LOWER(TRIM(app.Email)) = c.match_email
+        )
+    )
+)
+AND date_condition
