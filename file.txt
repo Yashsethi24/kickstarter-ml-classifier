@@ -1,77 +1,9 @@
-EMAIL_COL = "Email"
+E612337008
+E612335283
+E612336514
 
 
-def normalize_email(series):
-    return (
-        series.fillna("")
-        .astype(str)
-        .str.strip()
-        .str.lower()
-    )
-
-def prepare_matching_fields(df):
-
-    keys = pd.DataFrame(index=df.index)
-
-    keys["tu_request_id"] = (
-        df[ID_COL].astype("string").str.strip().fillna("")
-    )
-
-    keys["match_timestamp"] = pd.to_datetime(
-        df[TIMESTAMP_COL], utc=True, errors="coerce"
-    ).dt.date
-
-    keys["match_name"] = normalized_name(
-        df[FIRST_COL], df[LAST_COL]
-    )
-
-    keys["match_phone"] = normalize_phone(df[PHONE_COL])
-
-    keys["match_postal"] = normalize_postal(df[POSTAL_COL])
-
-    keys["match_email"] = normalize_email(df[EMAIL_COL])
-
-    return keys.drop_duplicates()
-
-
-
-keys = prepare_matching_fields(raw_tu)
-
-selected_customers = spark.createDataFrame(
-    list(keys.itertuples(index=False, name=None)),
-    """
-    tu_request_id string,
-    match_timestamp date,
-    match_name string,
-    match_phone string,
-    match_postal string,
-    match_email string
-    """
-)
-
-selected_customers.createOrReplaceTempView(
-    "selected_customers"
-)
-
-OR (
-    c.match_email <> ''
-    AND LOWER(TRIM(app.Email)) = c.match_email
-)
-
-
-ON (
-    -- Existing normalized name condition
-    name_condition
-
-    AND (
-        postal_condition
-
-        OR phone_condition
-
-        OR (
-            c.match_email <> ''
-            AND LOWER(TRIM(app.Email)) = c.match_email
-        )
-    )
-)
-AND date_condition
+E612335853
+E612336091
+E612334901
+E612335259
