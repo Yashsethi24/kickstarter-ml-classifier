@@ -1,224 +1,63 @@
-import pandas as pd
-import numpy as np
 
-df = final_MBNA.copy()
+from pyspark.sql import functions as F
 
-score_cols = ['IDXSC100', 'IDXSY100', 'IDXFP101']
+# All claims for the reporting months
+base_claims = (
+    spark.table("claims_flagged")
+    .filter(F.col("CLM_YM").cast("int").isin(REPORT_MONTHS))
+)
 
-# Create confirmed fraud flag
-df['Confirmed_Fraud_Flag'] = (
-    pd.to_numeric(
-        df['Confirmed_fraud'], errors='coerce'
-    ) == 1
-).astype(int)
+# Applications identified by your OM5 matching process
+om5_declined_ids = (
+    spark.table("matched_applications")
+    .select("APPLICATION_NUMBER")
+    .filter(F.col("APPLICATION_NUMBER").isNotNull())
+    .distinct()
+)
 
-# Create suspected fraud flag
-df['Suspected_Fraud_Flag'] = (
-    pd.to_numeric(
-        df['Suspected_fraud'], errors='coerce'
-    ) == 1
-).astype(int)
+# Priority 1: OM5 Declined
+om5_declined_claims = base_claims.join(
+    om5_declined_ids,
+    on="APPLICATION_NUMBER",
+    how="left_semi"
+)
 
-# Create overall fraud flag without double counting
-df['Fraud_Flag'] = (
-    (df['Confirmed_Fraud_Flag'] == 1) |
-    (df['Suspected_Fraud_Flag'] == 1)
-).astype(int)
+# All other claims, excluding OM5 Declined
+remaining_claims = base_claims.join(
+    om5_declined_ids,
+    on="APPLICATION_NUMBER",
+    how="left_anti"
+)
 
-# Convert scores to numeric
-for col in score_cols:
-    df[col] = pd.to_numeric(df[col], errors='coerce')
+# Create temporary views for your existing SQL logic
+om5_declined_claims.createOrReplaceTempView(
+    "om5_declined_claims"
+)
 
-# Create application month
-df['App_Month'] = pd.to_datetime(
-    df['Application_Date'], errors='coerce'
-).dt.to_period('M').astype(str)
+remaining_claims.createOrReplaceTempView(
+    "remaining_claims"
+)
 
 
-# Function for threshold analysis
-def threshold_analysis(data, col, thresholds):
 
-    total_apps = len(data)
 
-    total_confirmed_fraud = (
-        data['Confirmed_Fraud_Flag'].sum()
+om5_stats = (
+    om5_declined_claims
+    .agg(
+        F.countDistinct("ARRANGEMENTNO").alias("count"),
+        F.sum(
+            F.col("CHARGES").cast("decimal(20,2)")
+        ).alias("amount")
     )
+    .first()
+)
 
-    total_overall_fraud = (
-        data['Fraud_Flag'].sum()
-    )
-
-    # Cumulative distribution
-    report = (
-        data.groupby(col)
-        .agg(
-            Total_Apps=('Fraud_Flag', 'size'),
-            Confirmed_Fraud_Apps=(
-                'Confirmed_Fraud_Flag', 'sum'
-            ),
-            Overall_Fraud_Apps=('Fraud_Flag', 'sum')
-        )
-        .reindex(thresholds, fill_value=0)
-        .sort_index(ascending=False)
-        .cumsum()
-        .reset_index()
-        .rename(columns={col: 'Threshold'})
-    )
-
-    # Non-fraud applications
-    report['Confirmed_Non_Fraud_Apps'] = (
-        report['Total_Apps'] -
-        report['Confirmed_Fraud_Apps']
-    )
-
-    report['Overall_Non_Fraud_Apps'] = (
-        report['Total_Apps'] -
-        report['Overall_Fraud_Apps']
-    )
-
-    # Confirmed fraud detection rate
-    report['Confirmed_Detection_Rate_%'] = (
-        report['Confirmed_Fraud_Apps'] /
-        (total_confirmed_fraud or np.nan) * 100
-    ).round(2)
-
-    # Overall fraud detection rate
-    report['Overall_Detection_Rate_%'] = (
-        report['Overall_Fraud_Apps'] /
-        (total_overall_fraud or np.nan) * 100
-    ).round(2)
-
-    # Confirmed fraud FPR
-    report['Confirmed_FPR'] = (
-        report['Confirmed_Non_Fraud_Apps'] /
-        report['Confirmed_Fraud_Apps'].replace(0, np.nan)
-    ).round(2)
-
-    # Overall fraud FPR
-    report['Overall_FPR'] = (
-        report['Overall_Non_Fraud_Apps'] /
-        report['Overall_Fraud_Apps'].replace(0, np.nan)
-    ).round(2)
-
-    # Alert rate
-    report['Alert_Rate_%'] = (
-        report['Total_Apps'] /
-        (total_apps or np.nan) * 100
-    ).round(2)
-
-    # Confirmed fraud rate
-    report['Confirmed_Fraud_Rate_%'] = (
-        report['Confirmed_Fraud_Apps'] /
-        report['Total_Apps'].replace(0, np.nan) * 100
-    ).round(2)
-
-    # Overall fraud rate
-    report['Overall_Fraud_Rate_%'] = (
-        report['Overall_Fraud_Apps'] /
-        report['Total_Apps'].replace(0, np.nan) * 100
-    ).round(2)
-
-    return report
+om5_declined_node = {
+    "label": "OM5 Declined",
+    "count": int(om5_stats["count"] or 0),
+    "amount": float(om5_stats["amount"] or 0),
+    "children": []
+}
 
 
-# Initialize dictionaries
-results = {}
-monthly_results = {}
-combined_results = {}
-pivot_results = {}
 
-
-for col in score_cols:
-
-    # Get thresholds from overall population
-    thresholds = sorted(
-        df[col].dropna().unique(),
-        reverse=True
-    )
-
-    # Overall analysis
-    overall = threshold_analysis(
-        df, col, thresholds
-    )
-
-    results[col] = overall.copy()
-
-    overall['App_Month'] = 'Overall'
-
-    # Monthly analysis
-    monthly_reports = []
-
-    for month, month_df in df.groupby('App_Month'):
-
-        if month == 'NaT':
-            continue
-
-        report = threshold_analysis(
-            month_df, col, thresholds
-        )
-
-        report.insert(0, 'App_Month', month)
-
-        monthly_reports.append(report)
-
-    monthly_results[col] = pd.concat(
-        monthly_reports,
-        ignore_index=True
-    )
-
-    # Combine overall and monthly analysis
-    combined = pd.concat(
-        [overall, monthly_results[col]],
-        ignore_index=True
-    )
-
-    combined_results[col] = combined
-
-    # Metrics for pivot table
-    metrics = [
-        'Total_Apps',
-        'Confirmed_Fraud_Apps',
-        'Overall_Fraud_Apps',
-        'Confirmed_Detection_Rate_%',
-        'Overall_Detection_Rate_%',
-        'Confirmed_FPR',
-        'Overall_FPR',
-        'Alert_Rate_%',
-        'Confirmed_Fraud_Rate_%',
-        'Overall_Fraud_Rate_%'
-    ]
-
-    months = sorted(
-        monthly_results[col]['App_Month'].unique()
-    )
-
-    # Create consolidated pivot table
-    pivot = combined.pivot(
-        index='Threshold',
-        columns='App_Month',
-        values=metrics
-    )
-
-    pivot = pivot.reindex(
-        columns=pd.MultiIndex.from_product(
-            [metrics, ['Overall'] + months],
-            names=pivot.columns.names
-        )
-    )
-
-    pivot_results[col] = pivot.sort_index(
-        ascending=False
-    )
-
-
-# Display all reports
-for col in score_cols:
-
-    print(f'\nOverall Threshold Analysis: {col}')
-    display(results[col])
-
-    print(f'\nMonthly Threshold Analysis: {col}')
-    display(monthly_results[col])
-
-    print(f'\nConsolidated Threshold Analysis: {col}')
-    display(pivot_results[col])
