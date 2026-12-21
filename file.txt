@@ -1,7 +1,45 @@
-Hello Srujana,
-Following our internal discussions, the business has decided to proceed with the re-run of the impacted files.
-Upon further review, we identified that the input file format change impacted files from August 9 to November 5, 2026. This includes a total of 89 files, containing 173,594 records.
-Could you please advise on how we should proceed with the uploads? Should we upload all the files at once or in batches? Also, should we use the existing folder or a separate folder for the re-run?
-We would appreciate your guidance on the best approach to ensure a smooth re-run process.
-Regards,
-Yash
+E612363805
+E612363444
+E612362181
+E612363143
+E612361454
+E612361925
+E612362198
+E612362520
+E612359480
+
+E612364087
+
+E612365923
+E612365436
+E612365511
+E612365376
+E612365518
+E612365441
+E612364129
+E612365510
+E612365474
+E612364134
+E612364012
+E612364783
+E612364435
+E612365421
+E612365493
+E612363151
+E612361115
+E612362874
+E612361243
+E612362919
+E612359951
+E612359029
+E612360100
+E612360174
+E612358373
+E612360600
+E612358696
+E612360590
+E612360444
+E612358927
+E612359614
+E612360516
+E612360618
