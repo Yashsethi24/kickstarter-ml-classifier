@@ -1,63 +1,59 @@
 
-from pyspark.sql import functions as F
-
-# All claims for the reporting months
-base_claims = (
-    spark.table("claims_flagged")
-    .filter(F.col("CLM_YM").cast("int").isin(REPORT_MONTHS))
+# Normalize application numbers
+final_df["Application_Number"] = (
+    final_df["Application_Number"]
+    .astype("string")
+    .str.strip()
+    .str.upper()
 )
 
-# Applications identified by your OM5 matching process
-om5_declined_ids = (
-    spark.table("matched_applications")
-    .select("APPLICATION_NUMBER")
-    .filter(F.col("APPLICATION_NUMBER").isNotNull())
-    .distinct()
+matched_applications["APPLICATION_NUMBER"] = (
+    matched_applications["APPLICATION_NUMBER"]
+    .astype("string")
+    .str.strip()
+    .str.upper()
 )
 
-# Priority 1: OM5 Declined
-om5_declined_claims = base_claims.join(
-    om5_declined_ids,
-    on="APPLICATION_NUMBER",
-    how="left_semi"
+# Get unique TransUnion declined applications
+tu_declined_apps = (
+    matched_applications[
+        ["APPLICATION_NUMBER"]
+    ]
+    .dropna()
+    .drop_duplicates()
+    .rename(columns={
+        "APPLICATION_NUMBER": "Application_Number"
+    })
 )
 
-# All other claims, excluding OM5 Declined
-remaining_claims = base_claims.join(
-    om5_declined_ids,
-    on="APPLICATION_NUMBER",
-    how="left_anti"
+# Create TransUnion Declined indicator
+tu_declined_apps["TransUnion_Declined"] = 1
+
+# Remove flag if rerunning notebook cell
+final_df = final_df.drop(
+    columns=["TransUnion_Declined"],
+    errors="ignore"
 )
 
-# Create temporary views for your existing SQL logic
-om5_declined_claims.createOrReplaceTempView(
-    "om5_declined_claims"
+# Merge into final_df
+final_df = final_df.merge(
+    tu_declined_apps,
+    on="Application_Number",
+    how="left",
+    validate="many_to_one"
 )
 
-remaining_claims.createOrReplaceTempView(
-    "remaining_claims"
+# Applications not matched are not TU declined
+final_df["TransUnion_Declined"] = (
+    final_df["TransUnion_Declined"]
+    .fillna(0)
+    .astype(int)
 )
 
-
-
-
-om5_stats = (
-    om5_declined_claims
-    .agg(
-        F.countDistinct("ARRANGEMENTNO").alias("count"),
-        F.sum(
-            F.col("CHARGES").cast("decimal(20,2)")
-        ).alias("amount")
-    )
-    .first()
+print(
+    "TransUnion declined applications:",
+    final_df.loc[
+        final_df["TransUnion_Declined"] == 1,
+        "Application_Number"
+    ].nunique()
 )
-
-om5_declined_node = {
-    "label": "OM5 Declined",
-    "count": int(om5_stats["count"] or 0),
-    "amount": float(om5_stats["amount"] or 0),
-    "children": []
-}
-
-
-
