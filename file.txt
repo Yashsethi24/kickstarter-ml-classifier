@@ -1,70 +1,159 @@
-"TransUnion_Declined",
-
-
-df = df[columns].copy()
-
-for column in [
-    "OM5_Alerted",
-    "TUIDX",
-    "autoblock_alert_ind",
-    mismatch_col,
-    "TransUnion_Declined"
-]:
-    df[column] = pd.to_numeric(df[column], errors="raise")
-
-    if not df[column].dropna().isin([0, 1]).all():
-        raise ValueError(
-            f"{column} must contain only 0, 1, or missing values."
-        )
-
-
-df = attributes.merge(
-    application_loss,
-    on="Application_Number",
-    how="left",
-    validate="one_to_one"
+# Priority 1: TransUnion Declined
+is_tu_declined = (
+    df["TransUnion_Declined"].eq(1).fillna(False)
 )
 
-
-
-# Highest priority: TransUnion Declined applications
-tu_declined_rows = df.loc[
-    df["TransUnion_Declined"].eq(1)
-].copy()
-
-# Remaining applications for existing tree logic
-df_remaining = df.loc[
-    ~df["TransUnion_Declined"].eq(1)
-].copy()
+# Existing indicators
+is_om5 = df["OM5_Alerted"].eq(1).fillna(False)
+is_tuidx = df["TUIDX"].eq(1).fillna(False)
+has_alert = df["alert_date"].notna()
+has_mismatch = df[mismatch_col].eq(1).fillna(False)
+known_alert_type = df["autoblock_alert_ind"].isin([0, 1])
 
 
 
-# Create first-priority branch
-tu_declined_node = node(
-    "TransUnion Declined",
-    tu_declined_rows
+# ==========================================
+# PRIORITY 1: TransUnion Declined
+# ==========================================
+
+tu_declined_mask = is_tu_declined
+
+# ==========================================
+# PRIORITY 2: OM5 Alerted
+# ==========================================
+
+om5_mask = (
+    ~tu_declined_mask
+    & is_om5
 )
 
-# Your existing branches should use df_remaining
-# instead of df.
+# ==========================================
+# PRIORITY 3: Alerted
+# ==========================================
 
-# Insert TransUnion Declined as the first branch
-children = [
-    tu_declined_node,
-    *existing_children
-]
+alerted_mask = (
+    ~tu_declined_mask
+    & ~is_om5
+    & ~is_tuidx
+    & has_alert
+    & known_alert_type
+)
 
-# Root node must include all applications
-overall_tree = node(
-    "All Claims",
+# ==========================================
+# PRIORITY 4: Offline strategy
+# ==========================================
+
+tuidx_mask = (
+    ~tu_declined_mask
+    & ~is_om5
+    & is_tuidx
+)
+
+mismatch_mask = (
+    ~tu_declined_mask
+    & ~is_om5
+    & ~is_tuidx
+    & ~has_alert
+    & has_mismatch
+)
+
+offline_mask = tuidx_mask | mismatch_mask
+
+# ==========================================
+# PRIORITY 5: Not Alerted
+# ==========================================
+
+not_alerted_mask = ~(
+    tu_declined_mask
+    | om5_mask
+    | alerted_mask
+    | offline_mask
+)
+
+# ==========================================
+# Create classification dataframes
+# ==========================================
+
+tu_declined = df.loc[tu_declined_mask]
+
+om5 = df.loc[om5_mask]
+
+alerted = df.loc[alerted_mask]
+
+tuidx = df.loc[tuidx_mask]
+
+mismatch_only = df.loc[mismatch_mask]
+
+offline = df.loc[offline_mask]
+
+not_alerted = df.loc[not_alerted_mask]
+
+
+
+tree = node(
+    "Applications",
     df,
-    children=children
+    [
+        node(
+            "OM5 Alerted",
+            om5,
+            om5_timing_nodes(om5),
+        ),
+
+
+
+tree = node(
+    "Applications",
+    df,
+    [
+        # NEW: Highest-priority category
+        node(
+            "TransUnion Declined",
+            tu_declined
+        ),
+
+        # Existing categories
+        node(
+            "OM5 Alerted",
+            om5,
+            om5_timing_nodes(om5),
+        ),
+
+        node(
+            "Alerted",
+            alerted,
+            alert_children,
+        ),
+
+        node(
+            "Offline strategy",
+            offline,
+            [
+                node("TU IDX alerts", tuidx),
+                node("Address mismatch only", mismatch_only),
+            ],
+        ),
+
+        node(
+            "Not alerted",
+            not_alerted,
+            not_alerted_children,
+        ),
+    ],
 )
 
-assert len(df) == len(tu_declined_rows) + len(df_remaining)
+# Each application must belong to exactly one category
+classification_count = (
+    tu_declined_mask.astype(int)
+    + om5_mask.astype(int)
+    + alerted_mask.astype(int)
+    + offline_mask.astype(int)
+    + not_alerted_mask.astype(int)
+)
 
-assert abs(
-    df["tot_loss"].sum()
-    - tu_declined_rows["tot_loss"].sum()
-    - df_remaining["tot_loss"].sum()
-) < 0.01
+assert classification_count.eq(1).all(), (
+    "Some applications are missing or assigned "
+    "to multiple top-level categories."
+)
+
+print("Classification validated successfully.")
