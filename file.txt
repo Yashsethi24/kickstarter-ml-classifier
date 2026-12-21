@@ -1,59 +1,70 @@
+"TransUnion_Declined",
 
-# Normalize application numbers
-final_df["Application_Number"] = (
-    final_df["Application_Number"]
-    .astype("string")
-    .str.strip()
-    .str.upper()
-)
 
-matched_applications["APPLICATION_NUMBER"] = (
-    matched_applications["APPLICATION_NUMBER"]
-    .astype("string")
-    .str.strip()
-    .str.upper()
-)
+df = df[columns].copy()
 
-# Get unique TransUnion declined applications
-tu_declined_apps = (
-    matched_applications[
-        ["APPLICATION_NUMBER"]
-    ]
-    .dropna()
-    .drop_duplicates()
-    .rename(columns={
-        "APPLICATION_NUMBER": "Application_Number"
-    })
-)
+for column in [
+    "OM5_Alerted",
+    "TUIDX",
+    "autoblock_alert_ind",
+    mismatch_col,
+    "TransUnion_Declined"
+]:
+    df[column] = pd.to_numeric(df[column], errors="raise")
 
-# Create TransUnion Declined indicator
-tu_declined_apps["TransUnion_Declined"] = 1
+    if not df[column].dropna().isin([0, 1]).all():
+        raise ValueError(
+            f"{column} must contain only 0, 1, or missing values."
+        )
 
-# Remove flag if rerunning notebook cell
-final_df = final_df.drop(
-    columns=["TransUnion_Declined"],
-    errors="ignore"
-)
 
-# Merge into final_df
-final_df = final_df.merge(
-    tu_declined_apps,
+df = attributes.merge(
+    application_loss,
     on="Application_Number",
     how="left",
-    validate="many_to_one"
+    validate="one_to_one"
 )
 
-# Applications not matched are not TU declined
-final_df["TransUnion_Declined"] = (
-    final_df["TransUnion_Declined"]
-    .fillna(0)
-    .astype(int)
+
+
+# Highest priority: TransUnion Declined applications
+tu_declined_rows = df.loc[
+    df["TransUnion_Declined"].eq(1)
+].copy()
+
+# Remaining applications for existing tree logic
+df_remaining = df.loc[
+    ~df["TransUnion_Declined"].eq(1)
+].copy()
+
+
+
+# Create first-priority branch
+tu_declined_node = node(
+    "TransUnion Declined",
+    tu_declined_rows
 )
 
-print(
-    "TransUnion declined applications:",
-    final_df.loc[
-        final_df["TransUnion_Declined"] == 1,
-        "Application_Number"
-    ].nunique()
+# Your existing branches should use df_remaining
+# instead of df.
+
+# Insert TransUnion Declined as the first branch
+children = [
+    tu_declined_node,
+    *existing_children
+]
+
+# Root node must include all applications
+overall_tree = node(
+    "All Claims",
+    df,
+    children=children
 )
+
+assert len(df) == len(tu_declined_rows) + len(df_remaining)
+
+assert abs(
+    df["tot_loss"].sum()
+    - tu_declined_rows["tot_loss"].sum()
+    - df_remaining["tot_loss"].sum()
+) < 0.01
