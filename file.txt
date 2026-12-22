@@ -1,40 +1,27 @@
-%sql
-SELECT *
-FROM hive_metastore.canada_adhoc.tu_idx_applications_w_scores
-WHERE Application_Number IS NOT NULL
-  AND TRIM(Application_Number) <> ''
-QUALIFY ROW_NUMBER() OVER (
-    PARTITION BY Application_Number
-    ORDER BY As_of_date ASC NULLS LAST,
-             Unique_Application_ID ASC
-) > 1
+from pathlib import Path
+
+output_path = Path(r"YOUR_FOLDER_PATH")
+output_path.mkdir(parents=True, exist_ok=True)
+
+chunk_size = 25000
+
+for i, start in enumerate(range(0, len(final_df_v1), chunk_size), 1):
+
+    chunk = final_df_v1.iloc[start:start + chunk_size]
+
+    file_name = output_path / f"TU_rerun_{i:02d}.csv"
+
+    chunk.to_csv(file_name, index=False)
+
+    print(f"{file_name.name}: {len(chunk):,} records")
 
 
-%sql
-MERGE INTO hive_metastore.canada_adhoc.tu_idx_applications_w_scores AS t
+new_df = spark.read.csv(
+    "YOUR_DATABRICKS_FOLDER/TU_rerun_*.csv",
+    header=True,
+    inferSchema=False
+)
 
-USING (
-    SELECT Unique_Application_ID
-    FROM hive_metastore.canada_adhoc.tu_idx_applications_w_scores
-    WHERE Application_Number IS NOT NULL
-      AND TRIM(Application_Number) <> ''
-    QUALIFY ROW_NUMBER() OVER (
-        PARTITION BY Application_Number
-        ORDER BY As_of_date ASC NULLS LAST,
-                 Unique_Application_ID ASC
-    ) > 1
-) AS s
+print(new_df.count())
 
-ON t.Unique_Application_ID = s.Unique_Application_ID
-
-WHEN MATCHED THEN DELETE
-
-
-
-%sql
-SELECT Application_Number, COUNT(*) AS Record_Count
-FROM hive_metastore.canada_adhoc.tu_idx_applications_w_scores
-WHERE Application_Number IS NOT NULL
-  AND TRIM(Application_Number) <> ''
-GROUP BY Application_Number
-HAVING COUNT(*) > 1
+display(new_df.limit(10))
