@@ -1,25 +1,5 @@
-analysis_df = final_df_v3[
-    final_df_v3['Reconstructed_Application_Number'].notna()
-].copy()
-
-
-analysis_df['Original_Application_Number'] = analysis_df['Application_Number']
-
-analysis_df['Application_Number'] = analysis_df['Reconstructed_Application_Number']
-
-
-print("Total TU records:", len(final_df_v3))
-
-print("Matched records:", len(analysis_df))
-
-print("Excluded records:", len(final_df_v3) - len(analysis_df))
-
-print("Unique applications:", analysis_df['Application_Number'].nunique())
-
-print("Match rate:", round(len(analysis_df) / len(final_df_v3) * 100, 2), "%")
-
-print("Duplicate applications:", analysis_df['Application_Number'].duplicated().sum())
-
-display(analysis_df['Match_Status'].value_counts())
-
-
+CONCAT(
+    SUBSTRING(CAST(Application_Date AS STRING), 1, 4),
+    '-',
+    SUBSTRING(CAST(Application_Date AS STRING), 5, 2)
+) AS App_month
