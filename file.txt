@@ -1,27 +1,38 @@
+import pandas as pd
 from pathlib import Path
 
-output_path = Path(r"YOUR_FOLDER_PATH")
-output_path.mkdir(parents=True, exist_ok=True)
+folder_path = Path("/Workspace/Users/YOUR_USER/Applications Fraud/TU IDX/Daily Files TU2Cust/8681")
 
-chunk_size = 25000
+start_date = "20261106"
+end_date = "20261130"
 
-for i, start in enumerate(range(0, len(final_df_v1), chunk_size), 1):
+files = sorted([
+    f for f in folder_path.glob("*.txt")
+    if start_date <= f.stem <= end_date
+])
 
-    chunk = final_df_v1.iloc[start:start + chunk_size]
-
-    file_name = output_path / f"TU_rerun_{i:02d}.csv"
-
-    chunk.to_csv(file_name, index=False)
-
-    print(f"{file_name.name}: {len(chunk):,} records")
-
-
-new_df = spark.read.csv(
-    "YOUR_DATABRICKS_FOLDER/TU_rerun_*.csv",
-    header=True,
-    inferSchema=False
+df = pd.concat(
+    [
+        pd.read_csv(f, sep="|", dtype=str)
+        .assign(As_of_date=f.stem)
+        for f in files
+    ],
+    ignore_index=True
 )
 
-print(new_df.count())
+print("Total files:", len(files))
+print("Total records:", len(df))
 
-display(new_df.limit(10))
+display(df.head(10))
+
+
+from pyspark.sql.types import StructType, StructField, StringType
+
+schema = StructType([
+    StructField(c, StringType(), True) for c in df.columns
+])
+
+spark_df = spark.createDataFrame(
+    df.astype(object).where(df.notna(), None),
+    schema=schema
+)
