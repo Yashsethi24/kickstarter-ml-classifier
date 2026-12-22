@@ -1,102 +1,25 @@
-import pandas as pd
-
-pairs = matched_df.select(
-    "_TU_Row_ID",
-    "FIQM_Application_Number",
-    "Exact_Match"
-).toPandas()
-
-# Identify all possible applications for each TU record
-candidate_groups = (
-    pairs.groupby('_TU_Row_ID')
-    .agg(
-        Candidate_Set=(
-            'FIQM_Application_Number',
-            lambda x: tuple(sorted(set(x)))
-        ),
-        All_Exact=('Exact_Match', 'min')
-    )
-    .reset_index()
-)
-
-# Count how many TU records match each FIQM application
-application_usage = (
-    pairs.groupby('FIQM_Application_Number')['_TU_Row_ID']
-    .nunique()
-    .to_dict()
-)
-
-# Consider only TU records having multiple matches
-multiple_matches = candidate_groups[
-    candidate_groups['Candidate_Set'].map(len) > 1
+analysis_df = final_df_v3[
+    final_df_v3['Reconstructed_Application_Number'].notna()
 ].copy()
 
-resolved_mappings = []
 
-for applications, group in multiple_matches.groupby('Candidate_Set'):
+analysis_df['Original_Application_Number'] = analysis_df['Application_Number']
 
-    tu_ids = sorted(group['_TU_Row_ID'].tolist())
-    app_ids = sorted(applications)
-
-    # Resolve only balanced groups with entirely exact matches
-    if (
-        len(tu_ids) == len(app_ids)
-        and group['All_Exact'].eq(1).all()
-        and all(
-            application_usage[app] == len(tu_ids)
-            for app in app_ids
-        )
-    ):
-
-        for tu_id, app_id in zip(tu_ids, app_ids):
-
-            resolved_mappings.append({
-                '_TU_Row_ID': tu_id,
-                'Resolved_Application_Number': app_id
-            })
-
-resolved_mapping_df = pd.DataFrame(
-    resolved_mappings,
-    columns=[
-        '_TU_Row_ID',
-        'Resolved_Application_Number'
-    ]
-)
-
-print("Duplicate mappings resolved:", len(resolved_mapping_df))
+analysis_df['Application_Number'] = analysis_df['Reconstructed_Application_Number']
 
 
-final_df_v3 = final_df_v2.merge(
-    resolved_mapping_df,
-    on='_TU_Row_ID',
-    how='left',
-    validate='one_to_one'
-)
+print("Total TU records:", len(final_df_v3))
 
-final_df_v3['Reconstructed_Application_Number'] = (
-    final_df_v3['Mapped_Application_Number']
-    .combine_first(final_df_v3['Resolved_Application_Number'])
-)
+print("Matched records:", len(analysis_df))
 
-final_df_v3.loc[
-    final_df_v3['Resolved_Application_Number'].notna(),
-    'Match_Status'
-] = 'BALANCED_AMBIGUOUS'
+print("Excluded records:", len(final_df_v3) - len(analysis_df))
 
-assert len(final_df_v3) == len(final_df)
+print("Unique applications:", analysis_df['Application_Number'].nunique())
 
-display(final_df_v3['Match_Status'].value_counts())
+print("Match rate:", round(len(analysis_df) / len(final_df_v3) * 100, 2), "%")
+
+print("Duplicate applications:", analysis_df['Application_Number'].duplicated().sum())
+
+display(analysis_df['Match_Status'].value_counts())
 
 
-duplicate_check = final_df_v3[
-    final_df_v3['Reconstructed_Application_Number'].notna()
-    &
-    final_df_v3.duplicated(
-        subset=['Reconstructed_Application_Number'],
-        keep=False
-    )
-]
-
-display(duplicate_check)
-
-print("Remaining duplicate mappings:", len(duplicate_check))
