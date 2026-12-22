@@ -1,159 +1,141 @@
-# Priority 1: TransUnion Declined
-is_tu_declined = (
-    df["TransUnion_Declined"].eq(1).fillna(False)
+match_cols = [
+    'Last_Name',
+    'First_Name',
+    'Date_Of_Birth',
+    'City',
+    'Application_Date',
+    'Email_Address'
+]
+
+score_cols = [
+    'IDXSC100',
+    'IDXSY100',
+    'IDXFP101'
+]
+
+upload_df = final_df_v1[match_cols + score_cols].copy()
+
+upload_df.to_parquet('TU_rerun_scores.parquet', index=False)
+
+
+
+from pyspark.sql import functions as F
+from pyspark.sql.window import Window
+
+table_name = "hive_metastore.canada_adhoc.tu_idx_applications_w_scores"
+
+existing_df = spark.table(table_name)
+
+new_df = spark.read.parquet("YOUR_PATH/TU_rerun_scores.parquet")
+
+match_cols = [
+    'Last_Name',
+    'First_Name',
+    'Date_Of_Birth',
+    'City',
+    'Application_Date',
+    'Email_Address'
+]
+
+score_cols = [
+    'IDXSC100',
+    'IDXSY100',
+    'IDXFP101'
+]
+
+new_df = new_df.select(match_cols + score_cols).dropDuplicates()
+
+
+
+duplicates = (
+    new_df.groupBy(*match_cols)
+    .count()
+    .filter(F.col('count') > 1)
 )
 
-# Existing indicators
-is_om5 = df["OM5_Alerted"].eq(1).fillna(False)
-is_tuidx = df["TUIDX"].eq(1).fillna(False)
-has_alert = df["alert_date"].notna()
-has_mismatch = df[mismatch_col].eq(1).fillna(False)
-known_alert_type = df["autoblock_alert_ind"].isin([0, 1])
+display(duplicates)
+
+assert duplicates.count() == 0, "Conflicting incoming records found"
 
 
 
-# ==========================================
-# PRIORITY 1: TransUnion Declined
-# ==========================================
-
-tu_declined_mask = is_tu_declined
-
-# ==========================================
-# PRIORITY 2: OM5 Alerted
-# ==========================================
-
-om5_mask = (
-    ~tu_declined_mask
-    & is_om5
+matched_df = (
+    existing_df.alias("old")
+    .join(new_df.alias("new"), on=match_cols, how="inner")
+    .select(
+        *[F.col(f"old.{c}").alias(c) for c in match_cols],
+        F.col("old.Unique_Application_ID"),
+        F.col("old.As_of_date"),
+        *[F.col(f"new.{c}").alias(c) for c in score_cols]
+    )
+    .filter(F.col("As_of_date").isNotNull())
 )
 
-# ==========================================
-# PRIORITY 3: Alerted
-# ==========================================
-
-alerted_mask = (
-    ~tu_declined_mask
-    & ~is_om5
-    & ~is_tuidx
-    & has_alert
-    & known_alert_type
+window_spec = (
+    Window.partitionBy(*match_cols)
+    .orderBy(F.col("As_of_date").asc())
 )
 
-# ==========================================
-# PRIORITY 4: Offline strategy
-# ==========================================
-
-tuidx_mask = (
-    ~tu_declined_mask
-    & ~is_om5
-    & is_tuidx
+update_df = (
+    matched_df
+    .withColumn("rn", F.rank().over(window_spec))
+    .filter(F.col("rn") == 1)
+    .drop("rn")
 )
 
-mismatch_mask = (
-    ~tu_declined_mask
-    & ~is_om5
-    & ~is_tuidx
-    & ~has_alert
-    & has_mismatch
+# Check whether multiple records share the earliest date
+assert (
+    update_df.groupBy(*match_cols)
+    .count()
+    .filter(F.col("count") > 1)
+    .count() == 0
+), "Multiple records found with the same earliest As_of_date"
+
+
+
+print("Total incoming records:", new_df.count())
+
+print("Records to be updated:", update_df.count())
+
+print(
+    "Unmatched records:",
+    new_df.join(
+        update_df,
+        on=match_cols,
+        how="left_anti"
+    ).count()
 )
 
-offline_mask = tuidx_mask | mismatch_mask
+display(update_df.limit(20))
 
-# ==========================================
-# PRIORITY 5: Not Alerted
-# ==========================================
 
-not_alerted_mask = ~(
-    tu_declined_mask
-    | om5_mask
-    | alerted_mask
-    | offline_mask
+unmatched_df = new_df.join(
+    update_df,
+    on=match_cols,
+    how="left_anti"
 )
 
-# ==========================================
-# Create classification dataframes
-# ==========================================
-
-tu_declined = df.loc[tu_declined_mask]
-
-om5 = df.loc[om5_mask]
-
-alerted = df.loc[alerted_mask]
-
-tuidx = df.loc[tuidx_mask]
-
-mismatch_only = df.loc[mismatch_mask]
-
-offline = df.loc[offline_mask]
-
-not_alerted = df.loc[not_alerted_mask]
+display(unmatched_df)
 
 
+update_df.createOrReplaceTempView("tu_rerun_updates")
 
-tree = node(
-    "Applications",
-    df,
-    [
-        node(
-            "OM5 Alerted",
-            om5,
-            om5_timing_nodes(om5),
-        ),
-
-
-
-tree = node(
-    "Applications",
-    df,
-    [
-        # NEW: Highest-priority category
-        node(
-            "TransUnion Declined",
-            tu_declined
-        ),
-
-        # Existing categories
-        node(
-            "OM5 Alerted",
-            om5,
-            om5_timing_nodes(om5),
-        ),
-
-        node(
-            "Alerted",
-            alerted,
-            alert_children,
-        ),
-
-        node(
-            "Offline strategy",
-            offline,
-            [
-                node("TU IDX alerts", tuidx),
-                node("Address mismatch only", mismatch_only),
-            ],
-        ),
-
-        node(
-            "Not alerted",
-            not_alerted,
-            not_alerted_children,
-        ),
-    ],
+update_statement = ", ".join(
+    [f"t.{c} = s.{c}" for c in score_cols]
 )
 
-# Each application must belong to exactly one category
-classification_count = (
-    tu_declined_mask.astype(int)
-    + om5_mask.astype(int)
-    + alerted_mask.astype(int)
-    + offline_mask.astype(int)
-    + not_alerted_mask.astype(int)
+match_statement = " AND ".join(
+    [f"t.{c} = s.{c}" for c in match_cols]
 )
 
-assert classification_count.eq(1).all(), (
-    "Some applications are missing or assigned "
-    "to multiple top-level categories."
-)
+spark.sql(f"""
+    MERGE INTO {table_name} AS t
+    USING tu_rerun_updates AS s
 
-print("Classification validated successfully.")
+    ON t.Unique_Application_ID = s.Unique_Application_ID
+    AND t.As_of_date = s.As_of_date
+    AND {match_statement}
+
+    WHEN MATCHED THEN UPDATE SET
+        {update_statement}
+""")
