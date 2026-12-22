@@ -1,463 +1,102 @@
-from pyspark.sql import functions as F
-from pyspark.sql.types import (
-    StructType, StructField, StringType, LongType
-)
 import pandas as pd
 
-start_date = "2026-08-09"
-end_date = "2026-11-30"
-
-fiqm_df = spark.sql(f"""
-    SELECT
-        Primary_Family_Name AS Last_Name,
-        Primary_First_Name AS First_Name,
-        DATE_FORMAT(TRY_CAST(DOB AS DATE), 'yyyyMMdd') AS Date_Of_Birth,
-        Address_City AS City,
-        Address_Postal_Code AS Postal_Code,
-        DATE_FORMAT(
-            TRY_CAST(Application_Date AS DATE),
-            'yyyyMMdd'
-        ) AS Application_Date,
-        Email_Address,
-        CAST(Application_Number AS STRING) AS FIQM_Application_Number
-
-    FROM {APPLICATIONS_TABLE}
-
-    WHERE TO_DATE(Load_Date)
-        BETWEEN DATE '{start_date}' AND DATE '{end_date}'
-
-    AND (
-        Data_Source = 'MBNA'
-        OR CAST(Application_Number AS STRING) RLIKE '^[A-F]'
-        OR (
-            Product_Type = 'PUCC'
-            AND CAST(Application_Number AS STRING) NOT RLIKE '^[A-F]'
-            AND Decision_Path <> 'SAMD'
-        )
-    )
-""")
-
-print("FIQM records:", fiqm_df.count())
-
-
-
-
-match_cols = [
-    'Last_Name',
-    'First_Name',
-    'Date_Of_Birth',
-    'City',
-    'Postal_Code',
-    'Application_Date',
-    'Email_Address'
-]
-
-final_df = final_df.reset_index(drop=True)
-
-final_df['_TU_Row_ID'] = final_df.index
-
-tu_pd = final_df[match_cols].astype("string")
-
-tu_pd = tu_pd.astype(object).where(tu_pd.notna(), None)
-
-tu_pd['_TU_Row_ID'] = final_df['_TU_Row_ID']
-
-schema = StructType(
-    [StructField(c, StringType(), True) for c in match_cols]
-    + [StructField('_TU_Row_ID', LongType(), False)]
-)
-
-tu_df = spark.createDataFrame(tu_pd, schema=schema)
-
-print("TU records:", tu_df.count())
-
-
-
-def clean_text(col_name):
-
-    x = F.upper(F.trim(F.col(col_name).cast("string")))
-
-    return F.when(
-        x.isNotNull() & ~x.isin("", "NULL", "NONE", "NAN"),
-        x
-    )
-
-
-def clean_date(col_name):
-
-    x = F.trim(F.col(col_name).cast("string"))
-
-    x = F.regexp_replace(
-        x,
-        r"^(\d{4})-(\d{2})-(\d{2})(?:[ T].*)?$",
-        "$1$2$3"
-    )
-
-    x = F.regexp_replace(x, r"\.0$", "")
-
-    return F.when(x.rlike(r"^\d{8}$"), x)
-
-
-def normalize_data(df):
-
-    for c in ['First_Name', 'Last_Name', 'City', 'Postal_Code']:
-
-        df = df.withColumn(
-            c + '_Key',
-            F.regexp_replace(clean_text(c), r"[^\p{L}\p{N}]", "")
-        )
-
-        df = df.withColumn(
-            c + '_Key',
-            F.when(F.col(c + '_Key') != "", F.col(c + '_Key'))
-        )
-
-    df = df.withColumn(
-        'Email_Address_Key',
-        F.trim(
-            F.regexp_replace(clean_text('Email_Address'), r",+$", "")
-        )
-    )
-
-    df = df.withColumn(
-        'Email_Address_Key',
-        F.when(
-            F.col('Email_Address_Key') != "",
-            F.col('Email_Address_Key')
-        )
-    )
-
-    for c in ['Date_Of_Birth', 'Application_Date']:
-
-        df = df.withColumn(c + '_Key', clean_date(c))
-
-    return df
-
-
-tu_df = normalize_data(tu_df)
-fiqm_df = normalize_data(fiqm_df)
-
-
-def clean_text(col_name):
-
-    x = F.upper(F.trim(F.col(col_name).cast("string")))
-
-    return F.when(
-        x.isNotNull() & ~x.isin("", "NULL", "NONE", "NAN"),
-        x
-    )
-
-
-def clean_date(col_name):
-
-    x = F.trim(F.col(col_name).cast("string"))
-
-    x = F.regexp_replace(
-        x,
-        r"^(\d{4})-(\d{2})-(\d{2})(?:[ T].*)?$",
-        "$1$2$3"
-    )
-
-    x = F.regexp_replace(x, r"\.0$", "")
-
-    return F.when(x.rlike(r"^\d{8}$"), x)
-
-
-def normalize_data(df):
-
-    for c in ['First_Name', 'Last_Name', 'City', 'Postal_Code']:
-
-        df = df.withColumn(
-            c + '_Key',
-            F.regexp_replace(clean_text(c), r"[^\p{L}\p{N}]", "")
-        )
-
-        df = df.withColumn(
-            c + '_Key',
-            F.when(F.col(c + '_Key') != "", F.col(c + '_Key'))
-        )
-
-    df = df.withColumn(
-        'Email_Address_Key',
-        F.trim(
-            F.regexp_replace(clean_text('Email_Address'), r",+$", "")
-        )
-    )
-
-    df = df.withColumn(
-        'Email_Address_Key',
-        F.when(
-            F.col('Email_Address_Key') != "",
-            F.col('Email_Address_Key')
-        )
-    )
-
-    for c in ['Date_Of_Birth', 'Application_Date']:
-
-        df = df.withColumn(c + '_Key', clean_date(c))
-
-    return df
-
-
-tu_df = normalize_data(tu_df)
-fiqm_df = normalize_data(fiqm_df)
-
-
-candidates = (
-    tu_df.alias("t")
-    .join(
-        fiqm_df.alias("f"),
-
-        (
-            F.col("t.Date_Of_Birth_Key")
-            == F.col("f.Date_Of_Birth_Key")
-        )
-        &
-        (
-            F.col("t.Application_Date_Key")
-            == F.col("f.Application_Date_Key")
+pairs = matched_df.select(
+    "_TU_Row_ID",
+    "FIQM_Application_Number",
+    "Exact_Match"
+).toPandas()
+
+# Identify all possible applications for each TU record
+candidate_groups = (
+    pairs.groupby('_TU_Row_ID')
+    .agg(
+        Candidate_Set=(
+            'FIQM_Application_Number',
+            lambda x: tuple(sorted(set(x)))
         ),
-
-        how="inner"
+        All_Exact=('Exact_Match', 'min')
     )
-)
-
-
-def exact_match(column):
-
-    return F.coalesce(
-        F.col(f"t.{column}_Key") == F.col(f"f.{column}_Key"),
-        F.lit(False)
-    )
-
-
-def fuzzy_name_match(column):
-
-    a = F.col(f"t.{column}_Key")
-    b = F.col(f"f.{column}_Key")
-
-    return F.coalesce(
-        (a == b)
-        |
-        (
-            (F.levenshtein(a, b) <= 1)
-            & (F.least(F.length(a), F.length(b)) >= 5)
-        ),
-        F.lit(False)
-    )
-
-
-first_exact = exact_match("First_Name")
-last_exact = exact_match("Last_Name")
-
-first_fuzzy = fuzzy_name_match("First_Name")
-last_fuzzy = fuzzy_name_match("Last_Name")
-
-email_exact = exact_match("Email_Address")
-city_exact = exact_match("City")
-postal_exact = exact_match("Postal_Code")
-
-
-matched_df = (
-    candidates
-    .filter(
-        first_fuzzy
-        & last_fuzzy
-        & (email_exact | city_exact | postal_exact)
-    )
-    .select(
-        F.col("t._TU_Row_ID"),
-
-        F.col("f.FIQM_Application_Number"),
-
-        first_exact.cast("int").alias("First_Name_Match"),
-        last_exact.cast("int").alias("Last_Name_Match"),
-        email_exact.cast("int").alias("Email_Match"),
-        city_exact.cast("int").alias("City_Match"),
-        postal_exact.cast("int").alias("Postal_Code_Match"),
-
-        (
-            first_exact
-            & last_exact
-            & email_exact
-            & city_exact
-        ).cast("int").alias("Exact_Match")
-    )
-    .filter(
-        F.col("FIQM_Application_Number").isNotNull()
-        & (F.trim("FIQM_Application_Number") != "")
-    )
-)
-
-
-
-matched_df = (
-    matched_df
-    .groupBy("_TU_Row_ID", "FIQM_Application_Number")
-    .agg(
-        F.max("Exact_Match").alias("Exact_Match"),
-        F.count("*").alias("FIQM_Row_Count")
-    )
-)
-
-
-
-duplicate_tu = (
-    matched_df
-    .groupBy("_TU_Row_ID")
-    .agg(
-        F.countDistinct("FIQM_Application_Number")
-        .alias("Match_Count"),
-
-        F.sort_array(
-            F.collect_set("FIQM_Application_Number")
-        ).alias("Matching_Applications")
-    )
-    .filter(F.col("Match_Count") > 1)
-)
-
-display(duplicate_tu)
-
-print("One-to-many matches:", duplicate_tu.count())
-
-
-
-
-duplicate_fiqm = (
-    matched_df
-    .groupBy("FIQM_Application_Number")
-    .agg(
-        F.countDistinct("_TU_Row_ID").alias("TU_Record_Count")
-    )
-    .filter(F.col("TU_Record_Count") > 1)
-)
-
-display(duplicate_fiqm)
-
-print("Many-to-one matches:", duplicate_fiqm.count())
-
-
-mapping_summary = (
-    matched_df
-    .groupBy("_TU_Row_ID")
-    .agg(
-        F.countDistinct("FIQM_Application_Number")
-        .alias("Match_Count"),
-
-        F.min("FIQM_Application_Number")
-        .alias("Candidate_Application_Number"),
-
-        F.sort_array(
-            F.collect_set("FIQM_Application_Number")
-        ).alias("Matching_Applications"),
-
-        F.max("Exact_Match").alias("Exact_Match")
-    )
-)
-
-reverse_summary = (
-    matched_df
-    .groupBy("FIQM_Application_Number")
-    .agg(
-        F.countDistinct("_TU_Row_ID")
-        .alias("TU_Record_Count")
-    )
-)
-
-mapping_summary = (
-    mapping_summary.alias("m")
-    .join(
-        reverse_summary.alias("r"),
-
-        F.col("m.Candidate_Application_Number")
-        == F.col("r.FIQM_Application_Number"),
-
-        how="left"
-    )
-    .select("m.*", "r.TU_Record_Count")
-)
-
-mapping_final = (
-    tu_df.select("_TU_Row_ID")
-    .join(mapping_summary, on="_TU_Row_ID", how="left")
-    .fillna(0, subset=["Match_Count", "TU_Record_Count"])
-
-    .withColumn(
-        "Match_Status",
-
-        F.when(
-            F.col("Match_Count") == 0,
-            "UNMATCHED"
-        )
-        .when(
-            F.col("Match_Count") > 1,
-            "MULTIPLE_FIQM_MATCHES"
-        )
-        .when(
-            F.col("TU_Record_Count") > 1,
-            "MULTIPLE_TU_ROWS"
-        )
-        .when(
-            F.col("Exact_Match") == 1,
-            "UNIQUE_EXACT"
-        )
-        .otherwise("UNIQUE_FUZZY_REVIEW")
-    )
-
-    .withColumn(
-        "Proposed_Application_Number",
-        F.when(
-            (F.col("Match_Count") == 1)
-            & (F.col("TU_Record_Count") == 1),
-            F.col("Candidate_Application_Number")
-        )
-    )
-
-    .withColumn(
-        "Mapped_Application_Number",
-        F.when(
-            F.col("Match_Status") == "UNIQUE_EXACT",
-            F.col("Proposed_Application_Number")
-        )
-    )
-
-    .drop("Candidate_Application_Number")
-)
-
-
-
-final_df_v2 = final_df.merge(
-    mapping_final.toPandas(),
-    on="_TU_Row_ID",
-    how="left",
-    validate="one_to_one"
-)
-
-assert len(final_df_v2) == len(final_df)
-
-display(
-    final_df_v2['Match_Status']
-    .value_counts()
     .reset_index()
 )
 
+# Count how many TU records match each FIQM application
+application_usage = (
+    pairs.groupby('FIQM_Application_Number')['_TU_Row_ID']
+    .nunique()
+    .to_dict()
+)
 
-
-exact_matches = final_df_v2[
-    final_df_v2['Match_Status'] == 'UNIQUE_EXACT'
+# Consider only TU records having multiple matches
+multiple_matches = candidate_groups[
+    candidate_groups['Candidate_Set'].map(len) > 1
 ].copy()
 
-fuzzy_matches = final_df_v2[
-    final_df_v2['Match_Status'] == 'UNIQUE_FUZZY_REVIEW'
-].copy()
+resolved_mappings = []
 
-duplicate_matches = final_df_v2[
-    final_df_v2['Match_Status'].isin([
-        'MULTIPLE_FIQM_MATCHES',
-        'MULTIPLE_TU_ROWS'
-    ])
-].copy()
+for applications, group in multiple_matches.groupby('Candidate_Set'):
 
-unmatched_records = final_df_v2[
-    final_df_v2['Match_Status'] == 'UNMATCHED'
-].copy()
+    tu_ids = sorted(group['_TU_Row_ID'].tolist())
+    app_ids = sorted(applications)
+
+    # Resolve only balanced groups with entirely exact matches
+    if (
+        len(tu_ids) == len(app_ids)
+        and group['All_Exact'].eq(1).all()
+        and all(
+            application_usage[app] == len(tu_ids)
+            for app in app_ids
+        )
+    ):
+
+        for tu_id, app_id in zip(tu_ids, app_ids):
+
+            resolved_mappings.append({
+                '_TU_Row_ID': tu_id,
+                'Resolved_Application_Number': app_id
+            })
+
+resolved_mapping_df = pd.DataFrame(
+    resolved_mappings,
+    columns=[
+        '_TU_Row_ID',
+        'Resolved_Application_Number'
+    ]
+)
+
+print("Duplicate mappings resolved:", len(resolved_mapping_df))
+
+
+final_df_v3 = final_df_v2.merge(
+    resolved_mapping_df,
+    on='_TU_Row_ID',
+    how='left',
+    validate='one_to_one'
+)
+
+final_df_v3['Reconstructed_Application_Number'] = (
+    final_df_v3['Mapped_Application_Number']
+    .combine_first(final_df_v3['Resolved_Application_Number'])
+)
+
+final_df_v3.loc[
+    final_df_v3['Resolved_Application_Number'].notna(),
+    'Match_Status'
+] = 'BALANCED_AMBIGUOUS'
+
+assert len(final_df_v3) == len(final_df)
+
+display(final_df_v3['Match_Status'].value_counts())
+
+
+duplicate_check = final_df_v3[
+    final_df_v3['Reconstructed_Application_Number'].notna()
+    &
+    final_df_v3.duplicated(
+        subset=['Reconstructed_Application_Number'],
+        keep=False
+    )
+]
+
+display(duplicate_check)
+
+print("Remaining duplicate mappings:", len(duplicate_check))
