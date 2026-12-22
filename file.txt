@@ -139,3 +139,23 @@ spark.sql(f"""
     WHEN MATCHED THEN UPDATE SET
         {update_statement}
 """)
+
+
+upload_df.to_csv('TU_rerun_scores.csv', index=False)
+
+
+new_df = spark.read.csv(
+    "YOUR_PATH/TU_rerun_scores.csv",
+    header=True,
+    inferSchema=False
+)
+
+existing_df = spark.table(
+    "hive_metastore.canada_adhoc.tu_idx_applications_w_scores"
+)
+
+for col in match_cols + score_cols:
+    new_df = new_df.withColumn(
+        col,
+        F.col(col).cast(existing_df.schema[col].dataType)
+    )
