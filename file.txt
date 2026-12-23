@@ -1,4 +1,12 @@
-E612366477
-E612366929
-E612367332
-E612367431
+Hello Diane,
+
+I wanted to clarify a couple of things regarding Cortez:
+
+1. Real-time data availability: Once Cortez goes live, will we receive data for all the columns that we currently receive in batch? If not, could you please share the list of columns that will be available in real time?
+
+2. Consortium data: Will the consortium data currently used by the batch rules remain the same once Cortez goes live, or should we expect any changes in its availability or content?
+
+Thank you for your help!
+
+Best regards,
+Yash
