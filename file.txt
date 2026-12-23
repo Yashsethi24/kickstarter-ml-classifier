@@ -1,12 +1,193 @@
-Hello Diane,
+%sql
 
-I wanted to clarify a couple of things regarding Cortez:
+WITH amz_apps AS
+(
+    SELECT DISTINCT
+        Application_Number,
+        Application_Date,
+        Account_Number
+    FROM hive_metastore.fiqm.applications
+    WHERE Transit_Number = 'AMAZXX'
+        AND Application_Date >= '2026-09-01'
+        AND Application_Date < '2026-10-01'
+),
 
-1. Real-time data availability: Once Cortez goes live, will we receive data for all the columns that we currently receive in batch? If not, could you please share the list of columns that will be available in real time?
+-- Rules triggered by Amazon applications
 
-2. Consortium data: Will the consortium data currently used by the batch rules remain the same once Cortez goes live, or should we expect any changes in its availability or content?
+amz_alerts AS
+(
+    SELECT DISTINCT
+        application_number,
+        rule_name
+    FROM hive_metastore.fiqm.tdct_rt_match
+    WHERE task_name LIKE 'MBNA%'
+        AND task_name NOT LIKE '%RETRO%'
+        AND rule_name NOT LIKE 'PRCS%'
+        AND rule_name NOT IN ('MBNA_MN', 'MBNA_MA')
+        AND application_number IN
+        (
+            SELECT application_number
+            FROM amz_apps
+        )
+),
 
-Thank you for your help!
+-- Application-level fraud decisions
 
-Best regards,
-Yash
+app_decision AS
+(
+    SELECT
+        application_number,
+        MAX(
+            CASE WHEN action_status_code IN ('H', 'S')
+                 THEN 1 ELSE 0
+            END
+        ) AS App_Fraud_ind
+    FROM hive_metastore.fiqm.tdct_rt_action
+    WHERE date_updated >= '2026-06-01'
+        AND application_number IN
+        (
+            SELECT application_number
+            FROM amz_apps
+        )
+    GROUP BY application_number
+),
+
+-- TSYS fraud indicators
+
+app_tsys AS
+(
+    SELECT DISTINCT
+        a.application_number,
+        a.Application_Date,
+        a.Account_Number,
+        c.CUR_BAL_TOT,
+
+        CASE WHEN c.STATC_TIERED_AUTH IN ('L7', 'L8')
+             THEN 1 ELSE 0
+        END AS susp_ind_base,
+
+        CASE WHEN c.STC_SECURE_FRAUD != ''
+             AND DATEDIFF(
+                 DAY, c.OPEN_DT, c.SEC_FRAUD_STAT_DT
+             ) <= 90
+             THEN 1 ELSE 0
+        END AS cnf_fraud_ind
+
+    FROM amz_apps a
+
+    LEFT JOIN tsys.v_cfm_tsys_mbna_acct_slim c
+        ON a.Account_Number = c.APPLID
+        AND c.BRANCH = 'AMAZXX'
+),
+
+tsys_frauds AS
+(
+    SELECT
+        application_number,
+
+        SUM(CUR_BAL_TOT) AS CUR_BAL_TOT_SUM,
+
+        CASE WHEN MAX(susp_ind_base) = 1
+             AND MAX(cnf_fraud_ind) <> 1
+             THEN 1 ELSE 0
+        END AS SUSP_IND,
+
+        MAX(cnf_fraud_ind) AS CNF_FRAUD_IND
+
+    FROM app_tsys
+    GROUP BY application_number
+),
+
+-- Final application-level fraud tagging
+
+apps_final AS
+(
+    SELECT
+        a.application_number,
+        MIN(a.Application_Date) AS Application_Date,
+        MONTH(MIN(a.Application_Date)) AS App_mon,
+
+        COALESCE(b.App_Fraud_ind, 0) AS App_Fraud_ind,
+        COALESCE(c.CNF_FRAUD_IND, 0) AS CNF_FRAUD_IND,
+        COALESCE(c.SUSP_IND, 0) AS SUSP_IND,
+
+        CASE WHEN b.App_Fraud_ind = 1
+                  OR c.CNF_FRAUD_IND = 1
+                  OR c.SUSP_IND = 1
+             THEN 1 ELSE 0
+        END AS Fraud_ind,
+
+        COALESCE(c.CUR_BAL_TOT_SUM, 0) AS CUR_BAL_TOT_SUM
+
+    FROM amz_apps a
+
+    LEFT JOIN app_decision b
+        ON a.application_number = b.application_number
+
+    LEFT JOIN tsys_frauds c
+        ON a.application_number = c.application_number
+
+    GROUP BY
+        a.application_number,
+        b.App_Fraud_ind,
+        c.CNF_FRAUD_IND,
+        c.SUSP_IND,
+        c.CUR_BAL_TOT_SUM
+),
+
+-- Attach rules without excluding non-alerted applications
+
+alerts_decision_final AS
+(
+    SELECT
+        a.*,
+        COALESCE(b.rule_name, 'NO_RULE_FIRED') AS rule_name
+    FROM apps_final a
+
+    LEFT JOIN amz_alerts b
+        ON a.application_number = b.application_number
+)
+
+SELECT * FROM alerts_decision_final
+
+
+
+
+SELECT
+    App_mon,
+    COUNT(*) AS Total_Applications,
+    SUM(App_Fraud_ind) AS Application_Frauds,
+    SUM(CNF_FRAUD_IND) AS Confirmed_Frauds,
+    SUM(SUSP_IND) AS Suspected_Frauds,
+    SUM(Fraud_ind) AS Total_Frauds,
+    COUNT(*) - SUM(Fraud_ind) AS Total_Non_Frauds,
+    SUM(CASE WHEN Fraud_ind = 1
+             THEN CUR_BAL_TOT_SUM ELSE 0
+        END) AS Fraud_Balance
+FROM apps_final
+GROUP BY App_mon
+
+
+SELECT
+    rule_name,
+    COUNT(DISTINCT application_number) AS num_apps,
+
+    SUM(Fraud_ind) AS num_frauds,
+
+    COUNT(DISTINCT application_number)
+        - SUM(Fraud_ind) AS num_non_frauds,
+
+    SUM(CASE WHEN Fraud_ind = 1
+             THEN CUR_BAL_TOT_SUM ELSE 0
+        END) AS fraud_balance,
+
+    CASE WHEN SUM(Fraud_ind) = 0 THEN 9999
+         ELSE (COUNT(DISTINCT application_number)
+               - SUM(Fraud_ind)) * 1.0
+               / SUM(Fraud_ind)
+    END AS FPR
+
+FROM alerts_decision_final
+GROUP BY rule_name
+ORDER BY num_apps DESC
+
