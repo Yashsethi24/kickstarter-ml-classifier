@@ -125,4 +125,68 @@ ORDER BY
     a.Rule_Priority ASC NULLS LAST,
     a.rule_name
 
+, cumulative_perf AS
+(
+    SELECT
+        *,
 
+        SUM(Incremental_Frauds) OVER
+        (
+            ORDER BY Rule_Priority ASC NULLS LAST, rule_name
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS CF,
+
+        SUM(Incremental_Non_Frauds) OVER
+        (
+            ORDER BY Rule_Priority ASC NULLS LAST, rule_name
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS CNF,
+
+        SUM(Incremental_Apps) OVER
+        (
+            ORDER BY Rule_Priority ASC NULLS LAST, rule_name
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS CT
+
+    FROM incremental_perf
+    WHERE rule_name <> 'NO_RULE_FIRED'
+)
+
+
+SELECT
+    a.Rule_Priority,
+    a.rule_name,
+    a.Historical_FPR,
+
+    a.Incremental_Apps,
+    a.Incremental_Frauds,
+    a.Incremental_Non_Frauds,
+    a.Incremental_FPR,
+
+    a.CF,
+    a.CNF,
+    a.CT,
+
+    b.Total_Frauds AS TF,
+    b.Total_Apps - b.Total_Frauds AS TNF,
+    b.Total_Apps AS TT,
+
+    CASE WHEN a.CF = 0 THEN 9999
+         ELSE ROUND(a.CNF * 1.0 / a.CF, 4)
+    END AS FPR,
+
+    ROUND(
+        a.CF * 100.0 / NULLIF(b.Total_Frauds, 0), 4
+    ) AS Detection_Rate,
+
+    ROUND(
+        a.CT * 100.0 / NULLIF(b.Total_Apps, 0), 4
+    ) AS Alert_Rate
+
+FROM cumulative_perf a
+
+CROSS JOIN overall_population b
+
+ORDER BY
+    a.Rule_Priority ASC NULLS LAST,
+    a.rule_name
